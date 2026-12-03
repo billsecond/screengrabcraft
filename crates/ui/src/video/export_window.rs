@@ -1,8 +1,9 @@
-//! Export Video: a window to choose where the video goes, what it's made as (a video, a GIF, or
-//! just the sound), whether the whole of it or just the chosen stretch, whether its captions
-//! go with it, and a watermark on it; a window while it's being made, with Cancel; and one when
-//! it's made, to play it or show it selected in its folder. And Save the Frame as a Picture: the
-//! picture at the playhead, opened in the Image Editor.
+//! Export Video: a window to choose where the video goes, what it's made as (a video, a GIF or an
+//! animated PNG, or just the sound), whether the whole of it or just the chosen stretch, whether
+//! its captions go with it, and a watermark on it; a window while it's being made, with Cancel;
+//! and one when it's made, to play it or show it selected in its folder. Save As: one save
+//! dialog for a video (made as the last one was) or the frame at the playhead as a picture. And
+//! Save the Frame as a Picture: the picture at the playhead, opened in the Image Editor.
 
 use egui::RichText;
 
@@ -67,6 +68,7 @@ fn fit_captions(c: &mut ExportChoice) {
 enum Made {
     Video,
     Gif,
+    Apng,
     Sound,
 }
 
@@ -75,6 +77,8 @@ impl Made {
         let p = path.to_ascii_lowercase();
         if p.ends_with(".gif") {
             Made::Gif
+        } else if p.ends_with(".apng") || p.ends_with(".png") {
+            Made::Apng
         } else if p.ends_with(".wav") || p.ends_with(".m4a") {
             Made::Sound
         } else {
@@ -152,11 +156,9 @@ impl VideoView {
         self.export = Some(ExportStep::Choose(c));
     }
 
-    /// The picture at the playhead (as the video shows it, at the recording's own size), saved
-    /// in the captures folder and opened in the Image Editor: its window, through the host (in a
-    /// browser, downloaded).
-    pub fn save_frame(&mut self, ed: &mut Editor, ctx: &egui::Context) {
-        use screengrabcraft_model::ImageFormat;
+    /// The picture at the playhead, as the video shows it, at the recording's own size; and what
+    /// it is, for its name (the video's name and the time).
+    fn frame_picture(&self) -> (screengrabcraft_model::Raster, String) {
         let (sw, sh) = self
             .rec
             .header
@@ -174,7 +176,16 @@ impl VideoView {
         let at = self.playhead.min(self.length().saturating_sub(1));
         let picture = composer.frame(timeline, at);
         let stem = std::path::Path::new(&self.name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Video".to_string());
-        let source = format!("{stem} {}", super::clock(at).replace(':', "."));
+        (picture, format!("{stem} {}", super::clock(at).replace(':', ".")))
+    }
+
+    /// The picture at the playhead (as the video shows it, at the recording's own size), saved
+    /// in the captures folder and opened in the Image Editor: its window, through the host (in a
+    /// browser, downloaded).
+    pub fn save_frame(&mut self, ed: &mut Editor, ctx: &egui::Context) {
+        use screengrabcraft_model::ImageFormat;
+        let (picture, source) = self.frame_picture();
+        let (w, h) = (picture.width(), picture.height());
         if !ed.services.has_paths() {
             let made = screengrabcraft_render::encode(&picture, ImageFormat::Png, 90).map_err(|e| e.to_string());
             match made.and_then(|png| ed.services.download(&format!("{source}.png"), &png)) {
@@ -206,20 +217,93 @@ impl VideoView {
         }
     }
 
+    /// Save As: one save dialog listing the videos made here (the kind last made first, what the
+    /// name is given) and the pictures the frame at the playhead is saved as. In a browser, the
+    /// frame is downloaded as a picture.
+    pub fn save_as(&mut self, ed: &mut Editor, ctx: &egui::Context) {
+        if matches!(self.export, Some(ExportStep::Making { .. })) {
+            return;
+        }
+        if !ed.services.has_paths() {
+            self.save_frame(ed, ctx);
+            return;
+        }
+        let kinds = crate::save_as::video_kinds(&ed.services.video_formats(), self.export_last.map(|(f, _)| f));
+        let ext = kinds.first().map(|k| crate::save_as::filter_of(*k).1.first().copied().unwrap_or("png")).unwrap_or("png");
+        let stem = std::path::Path::new(&self.name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Video".to_string());
+        ed.saving = None;
+        ed.saving_project = false;
+        ed.saving_transcript = None;
+        ed.saving_video = false;
+        ed.saving_video_as = true;
+        ed.services.request_save(&format!("{stem}.{ext}"), &crate::save_as::filters(&kinds));
+    }
+
+    /// Save As's dialog has answered: a picture's name saves the frame at the playhead there; a
+    /// video's (or sound's) starts making it, as the last one was made (its captions, the whole
+    /// video), with no window to choose in first.
+    pub fn save_as_to(&mut self, ed: &mut Editor, ctx: &egui::Context, path: &str) {
+        use crate::save_as::SaveKind;
+        let formats = ed.services.video_formats();
+        let kinds = crate::save_as::video_kinds(&formats, self.export_last.map(|(f, _)| f));
+        // A name with no type of its own is the first type's (the one the dialog offered).
+        let Some(kind) = crate::save_as::kind_of(path, &kinds).or_else(|| {
+            let has_ext = std::path::Path::new(path).extension().is_some();
+            kinds.first().copied().filter(|_| !has_ext)
+        }) else {
+            ed.error(ctx, format!("{} isn't a kind of file Save As makes: choose one of the types listed", file_name(path)));
+            return;
+        };
+        let path = crate::save_as::named_as(path, kind);
+        match kind {
+            SaveKind::Picture(format) => self.save_frame_to(ed, ctx, &path, format),
+            SaveKind::Video(format) => {
+                if matches!(self.export, Some(ExportStep::Making { .. })) {
+                    return;
+                }
+                let have_captions = !self.cues.is_empty();
+                let usual = if self.session.timeline.captions.burn { CaptionsIn::Picture } else { CaptionsIn::Subtitles };
+                let captions = if have_captions { self.export_last.map_or(usual, |(_, c)| c) } else { CaptionsIn::Off };
+                let mut c = ExportChoice { path, chosen: true, format, captions, formats, stretch: None, only_stretch: false };
+                fit_captions(&mut c);
+                self.start_export(ed, ctx, &c);
+            }
+            SaveKind::Project => ed.error(ctx, "The video editor keeps its edits by itself: choose a video or a picture"),
+        }
+    }
+
+    /// The picture at the playhead saved at `path`, as `format`.
+    pub fn save_frame_to(&mut self, ed: &mut Editor, ctx: &egui::Context, path: &str, format: screengrabcraft_model::ImageFormat) {
+        let (picture, _) = self.frame_picture();
+        let saved =
+            screengrabcraft_render::encode(&picture, format, 92).map_err(|e| e.to_string()).and_then(|bytes| ed.services.write_file(path, &bytes));
+        match saved {
+            Ok(()) => {
+                log::info!("a frame saved as a picture: {} × {}, {}", picture.width(), picture.height(), file_name(path));
+                ed.toast(ctx, format!("Saved {}", file_name(path)));
+            }
+            Err(e) => ed.error(ctx, format!("The frame could not be saved: {e}")),
+        }
+    }
+
     /// The save dialog Export Video's Change… opened has answered: the video goes there. A name
-    /// ending as another kind of file this computer makes (`.gif`, `.wav`) makes that kind.
+    /// ending as another kind of file this computer makes (`.gif`, `.apng`, `.wav`) makes that kind.
     pub fn export_saved_to(&mut self, path: &str) {
         let Some(ExportStep::Choose(c)) = self.export.as_mut() else { return };
         let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        let named = |f: VideoFormat, ext: &str| f.filter().1.contains(&ext);
         if let Some(ext) = ext.as_deref()
-            && ext != c.format.extension()
-            && let Some(f) = c.formats.iter().copied().find(|f| f.extension() == ext)
+            && !named(c.format, ext)
+            && let Some(f) = c.formats.iter().copied().find(|f| named(*f, ext))
         {
             c.format = f;
         }
         fit_captions(c);
         // A name without the extension of what's made gets it.
-        c.path = if ext.as_deref() == Some(c.format.extension()) { path.to_string() } else { format!("{path}.{}", c.format.extension()) };
+        c.path = match ext.as_deref() {
+            Some(e) if named(c.format, e) => path.to_string(),
+            _ => format!("{path}.{}", c.format.extension()),
+        };
         c.chosen = true;
     }
 
@@ -347,6 +431,7 @@ impl VideoView {
             ExportStep::Made { path, subtitles } => {
                 let (title, open) = match Made::of(&path) {
                     Made::Gif => ("GIF Exported", "Open GIF"),
+                    Made::Apng => ("Animated PNG Exported", "Open Animated PNG"),
                     Made::Sound => ("Sound Exported", "Play Sound"),
                     Made::Video => ("Video Exported", "Play Video"),
                 };
@@ -399,6 +484,7 @@ impl VideoView {
                     ed.saving = None;
                     ed.saving_project = false;
                     ed.saving_transcript = None;
+                    ed.saving_video_as = false;
                     ed.saving_video = true;
                     ed.services.request_save(&file_name(&c.path), &[c.format.filter()]);
                 }
@@ -462,7 +548,9 @@ impl VideoView {
         } else {
             for option in [CaptionsIn::Off, CaptionsIn::Picture, CaptionsIn::Subtitles] {
                 let (possible, why) = match option {
-                    CaptionsIn::Subtitles => (c.format.has_sound(), "A GIF or a see-through video has no sound, so it has no subtitles"),
+                    CaptionsIn::Subtitles => {
+                        (c.format.has_sound(), "A GIF, an animated PNG or a see-through video has no sound, so it has no subtitles")
+                    }
                     CaptionsIn::Picture => (c.format.has_picture(), "Just the sound has no picture to put them on"),
                     CaptionsIn::Off => (true, ""),
                 };

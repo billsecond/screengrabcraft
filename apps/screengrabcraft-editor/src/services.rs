@@ -16,8 +16,8 @@ use screengrabcraft_media::timeline::Timeline;
 use screengrabcraft_model::{CaptureMode, EditorSettings, ImageFormat, PROJECT_EXT, Raster, Stamp};
 use screengrabcraft_render::matte::Matting;
 use screengrabcraft_ui::services::{
-    DialogResult, Filter, Kept, NarrationTake, OpenedFile, ReadText, RecentItem, SaveJob, Saved, Services, SoundOut, TextLine, VideoExport,
-    VideoFormat, VideoJob,
+    DialogResult, Filter, Kept, NarrationTake, OpenedFile, PictureVideoJob, ReadText, RecentItem, SaveJob, Saved, Services, SoundOut, TextLine,
+    VideoExport, VideoFormat, VideoJob,
 };
 
 /// Files larger than this are not opened.
@@ -496,6 +496,14 @@ impl Services for DesktopServices {
 
     fn export_video(&self, job: VideoJob) -> Result<VideoExport, String> {
         crate::video::export(job, self.ctx.clone())
+    }
+
+    fn picture_video_formats(&self) -> Vec<VideoFormat> {
+        crate::video::picture_formats()
+    }
+
+    fn export_picture_video(&self, job: PictureVideoJob) -> Result<VideoExport, String> {
+        crate::video::export_picture(job, self.ctx.clone())
     }
 
     fn request_pictures_video(&self) {

@@ -1,4 +1,4 @@
-//! Animated GIFs: written from recorded frames, and played back.
+//! Animated GIFs: written from recorded frames, and played back. And animated PNGs, written.
 //!
 //! Frames come in as they are captured, each with the time since the one before. A frame that
 //! is the same as the one before only makes that one last longer, so a still screen costs
@@ -8,9 +8,13 @@
 //! up the capture: frames are put in order again as they are written.
 //!
 //! [`Player`] reads a GIF a frame at a time, so a long recording holds one frame in memory.
+//!
+//! [`ApngWriter`] writes an animated PNG (APNG) the same way, in full colour and with its
+//! see-through parts kept: still frames merged, each frame only the part that changed, playing
+//! round and round.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -236,6 +240,202 @@ fn changed_area(before: &Raster, frame: &Raster) -> Option<(u32, u32, u32, u32)>
     let top = top?;
     let side = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
     Some((side(left), side(top), side(right.saturating_sub(left) + 1), side(bottom.saturating_sub(top) + 1)))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApngError {
+    #[error("an animated PNG can be at most {MAX_SIDE} pixels a side, and {MAX_PIXELS} pixels in all")]
+    TooLarge,
+    #[error("the frames are not all the same size")]
+    WrongSize,
+    #[error("an animated PNG can have at most {APNG_MAX_FRAMES} frames")]
+    TooManyFrames,
+    #[error("an animated PNG needs at least one frame")]
+    NoFrames,
+    #[error("writing the animated PNG failed: {0}")]
+    Write(String),
+}
+
+/// The most frames an animated PNG is made with (each is a picture of its own to whoever opens it).
+pub const APNG_MAX_FRAMES: u32 = 100_000;
+/// The bytes of an `acTL` chunk: its length, its name, the frames and the plays, its checksum.
+const ACTL_LEN: u64 = 20;
+
+/// Where an animated PNG goes, counting what's written and keeping its last bytes.
+struct Out<W> {
+    w: W,
+    written: u64,
+    tail: Vec<u8>,
+}
+
+/// The output, shared between the PNG encoder (which owns what it writes to) and the writer,
+/// which needs it back at the end to put the true number of frames in.
+struct Shared<W>(Arc<Mutex<Out<W>>>);
+
+impl<W> Shared<W> {
+    fn with<R>(&self, f: impl FnOnce(&mut Out<W>) -> R) -> R {
+        let mut out = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut out)
+    }
+}
+
+impl<W: Write> Write for Shared<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.with(|out| {
+            let wrote = out.w.write(buf)?;
+            out.written = out.written.saturating_add(u64::try_from(wrote).unwrap_or(u64::MAX));
+            let keep = ACTL_LEN as usize;
+            out.tail.extend_from_slice(buf.get(wrote.saturating_sub(keep)..wrote).unwrap_or_default());
+            let extra = out.tail.len().saturating_sub(keep);
+            out.tail.drain(..extra);
+            Ok(wrote)
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.with(|out| out.w.flush())
+    }
+}
+
+/// An animated PNG written a frame at a time (see the module's notes). `W` must seek: the number
+/// of frames is known only at the end, and is written back into the file's head then.
+pub struct ApngWriter<W: Write + Seek> {
+    png: Option<png::Writer<Shared<W>>>,
+    out: Arc<Mutex<Out<W>>>,
+    /// Bytes written before the `acTL` chunk, which says how many frames there are.
+    actl_at: u64,
+    width: u32,
+    height: u32,
+    /// The frame waiting to be written, and how long it has been shown so far (ms).
+    pending: Option<(Raster, u32)>,
+    /// The last frame written: what the next one is drawn over.
+    before: Option<Raster>,
+    frames: u32,
+}
+
+fn apng_error(e: impl std::fmt::Display) -> ApngError {
+    ApngError::Write(e.to_string())
+}
+
+/// An `acTL` chunk: `frames` frames, played round and round.
+fn actl_chunk(frames: u32) -> [u8; ACTL_LEN as usize] {
+    let mut chunk = [0u8; ACTL_LEN as usize];
+    chunk[..4].copy_from_slice(&8u32.to_be_bytes());
+    chunk[4..8].copy_from_slice(b"acTL");
+    chunk[8..12].copy_from_slice(&frames.to_be_bytes());
+    // chunk[12..16]: no number of plays.
+    let crc = crc32fast::hash(&chunk[4..16]);
+    chunk[16..].copy_from_slice(&crc.to_be_bytes());
+    chunk
+}
+
+/// How long a frame is shown, as the numerator and denominator of a fraction of a second: in
+/// thousandths up to a minute or so, in hundredths beyond (at most about eleven minutes).
+fn apng_delay(ms: u32) -> (u16, u16) {
+    let ms = ms.max(10);
+    match u16::try_from(ms) {
+        Ok(v) => (v, 1000),
+        Err(_) => (u16::try_from(ms / 10).unwrap_or(u16::MAX), 100),
+    }
+}
+
+impl<W: Write + Seek> ApngWriter<W> {
+    pub fn new(out: W, width: u32, height: u32) -> Result<ApngWriter<W>, ApngError> {
+        if screengrabcraft_model::raster::checked_len(width, height).is_err() {
+            return Err(ApngError::TooLarge);
+        }
+        let shared = Arc::new(Mutex::new(Out { w: out, written: 0, tail: Vec::new() }));
+        let mut encoder = png::Encoder::new(Shared(Arc::clone(&shared)), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        // As many frames as there can be for now (the true number goes in at the end), played
+        // round and round (no number of plays).
+        encoder.set_animated(APNG_MAX_FRAMES, 0).map_err(apng_error)?;
+        // Each frame is put over what's there, its own pixels (see-through ones too) replacing
+        // the area it covers, and left there for the next.
+        encoder.set_dispose_op(png::DisposeOp::None).map_err(apng_error)?;
+        encoder.set_blend_op(png::BlendOp::Source).map_err(apng_error)?;
+        let png = encoder.write_header().map_err(apng_error)?;
+        // The header ends with the `acTL` chunk (nothing else is asked for), checked here: it's
+        // written over at the end.
+        let (written, ends_right) = Shared(Arc::clone(&shared)).with(|out| (out.written, out.tail[..] == actl_chunk(APNG_MAX_FRAMES)));
+        let actl_at = written.checked_sub(ACTL_LEN).filter(|_| ends_right);
+        let actl_at = actl_at.ok_or_else(|| ApngError::Write("the PNG header isn't as expected".to_string()))?;
+        Ok(ApngWriter { png: Some(png), out: shared, actl_at, width, height, pending: None, before: None, frames: 0 })
+    }
+
+    /// Adds a frame shown `delay_ms` after the previous one. One the same as the one before only
+    /// makes that one last longer.
+    pub fn push(&mut self, frame: Raster, delay_ms: u32) -> Result<(), ApngError> {
+        if frame.width() != self.width || frame.height() != self.height {
+            return Err(ApngError::WrongSize);
+        }
+        let Some((prev, shown)) = self.pending.take() else {
+            self.pending = Some((frame, 0));
+            return Ok(());
+        };
+        if prev.pixels() == frame.pixels() {
+            self.pending = Some((prev, shown.saturating_add(delay_ms)));
+            return Ok(());
+        }
+        // The previous frame lasts until this one comes.
+        self.write(&prev, shown.saturating_add(delay_ms))?;
+        self.before = Some(prev);
+        self.pending = Some((frame, 0));
+        Ok(())
+    }
+
+    /// Writes a frame shown for `shown_ms`: only the box round what changed from the frame
+    /// before (the first frame whole).
+    fn write(&mut self, frame: &Raster, shown_ms: u32) -> Result<(), ApngError> {
+        if self.frames >= APNG_MAX_FRAMES {
+            return Err(ApngError::TooManyFrames);
+        }
+        let Some(png) = self.png.as_mut() else { return Err(ApngError::Write("the animated PNG is already finished".to_string())) };
+        let (x, y, w, h) = self.before.as_ref().and_then(|before| changed_area(before, frame)).unwrap_or((0, 0, frame.width(), frame.height()));
+        let whole = (x, y, w, h) == (0, 0, frame.width(), frame.height());
+        let part;
+        let pixels = if whole {
+            frame.pixels()
+        } else {
+            part = frame.crop(x, y, w, h).ok_or_else(|| ApngError::Write("a frame's changes are off the picture".to_string()))?;
+            part.pixels()
+        };
+        // The position first: the size is checked against where the frame is.
+        png.reset_frame_position().map_err(apng_error)?;
+        png.set_frame_dimension(w, h).map_err(apng_error)?;
+        png.set_frame_position(x, y).map_err(apng_error)?;
+        let (num, den) = apng_delay(shown_ms);
+        png.set_frame_delay(num, den).map_err(apng_error)?;
+        png.write_image_data(pixels).map_err(apng_error)?;
+        self.frames += 1;
+        Ok(())
+    }
+
+    /// Writes the last frame (shown for `last_ms`), ends the file, and puts the number of frames
+    /// written into its head. Gives back the output and how many frames it has.
+    pub fn finish(mut self, last_ms: u32) -> Result<(W, u32), ApngError> {
+        if let Some((prev, shown)) = self.pending.take() {
+            self.write(&prev, shown.saturating_add(last_ms))?;
+        }
+        if self.frames == 0 {
+            return Err(ApngError::NoFrames);
+        }
+        let png = self.png.take().ok_or_else(|| ApngError::Write("the animated PNG is already finished".to_string()))?;
+        png.finish().map_err(apng_error)?;
+        let Out { w: mut out, written, .. } = Arc::try_unwrap(self.out)
+            .map_err(|_| ApngError::Write("the animated PNG is still being written".to_string()))?
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The true number of frames, played round and round, over the stand-in.
+        let chunk = actl_chunk(self.frames);
+        let back = i64::try_from(written.saturating_sub(self.actl_at)).map_err(apng_error)?;
+        out.seek(SeekFrom::Current(-back)).map_err(apng_error)?;
+        out.write_all(&chunk).map_err(apng_error)?;
+        out.seek(SeekFrom::Current(back.saturating_sub(ACTL_LEN as i64))).map_err(apng_error)?;
+        out.flush().map_err(apng_error)?;
+        Ok((out, self.frames))
+    }
 }
 
 /// The most frames counted in a file (each costs a moment when it's opened).
@@ -594,5 +794,157 @@ mod tests {
         assert_eq!(first.delay, 20, "200 ms for the merged red");
         assert_eq!(&first.buffer[..3], &[0xE5, 0x39, 0x35]);
         assert!(GifWriter::new(Vec::new(), 70_000, 10).is_err());
+    }
+
+    /// An animated PNG as a decoder reads it: frames and plays, then each frame's position,
+    /// size and delay (as a numerator and denominator).
+    fn apng_frames(bytes: &[u8]) -> ((u32, u32), Vec<(u32, u32, u32, u32, u16, u16)>) {
+        let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
+        let actl = reader.info().animation_control.unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let mut frames = Vec::new();
+        for _ in 0..actl.num_frames {
+            reader.next_frame(&mut buf).unwrap();
+            let f = reader.info().frame_control.unwrap();
+            frames.push((f.x_offset, f.y_offset, f.width, f.height, f.delay_num, f.delay_den));
+        }
+        ((actl.num_frames, actl.num_plays), frames)
+    }
+
+    /// An animated PNG played back whole by the image crate: each frame's pixels and delay (ms).
+    fn apng_played(bytes: Vec<u8>) -> Vec<(Raster, u32)> {
+        let dec = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).unwrap().apng().unwrap();
+        dec.into_frames()
+            .map(|f| {
+                let f = f.unwrap();
+                let (num, den) = f.delay().numer_denom_ms();
+                let img = f.into_buffer();
+                (Raster::new(img.width(), img.height(), img.into_raw()).unwrap(), num / den.max(1))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_animated_png_reads_back_with_its_frames_times_and_plays() {
+        let mut w = ApngWriter::new(Cursor::new(Vec::new()), 8, 6).unwrap();
+        w.push(Raster::filled(8, 6, Color::RED).unwrap(), 0).unwrap();
+        w.push(Raster::filled(8, 6, BLUE).unwrap(), 200).unwrap();
+        w.push(Raster::filled(8, 6, GREEN).unwrap(), 300).unwrap();
+        let (out, frames) = w.finish(400).unwrap();
+        assert_eq!(frames, 3);
+        let bytes = out.into_inner();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let ((count, plays), info) = apng_frames(&bytes);
+        assert_eq!((count, plays), (3, 0), "three frames, round and round");
+        let delays: Vec<(u16, u16)> = info.iter().map(|f| (f.4, f.5)).collect();
+        assert_eq!(delays, vec![(200, 1000), (300, 1000), (400, 1000)]);
+
+        let played = apng_played(bytes);
+        assert_eq!(played.len(), 3);
+        assert_eq!(played.iter().map(|f| f.1).collect::<Vec<_>>(), vec![200, 300, 400]);
+        assert_eq!(&played[0].0.pixels()[..4], &[0xE5, 0x39, 0x35, 255], "full colour, not a palette's nearest");
+        assert_eq!(&played[2].0.pixels()[..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn an_animated_png_merges_still_frames_and_holds_only_what_changed() {
+        let first = noise(16, 12, 1);
+        let mut second = first.clone();
+        for (x, y) in [(3usize, 2usize), (9, 7)] {
+            second.pixels_mut()[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4].copy_from_slice(&[1, 2, 3, 255]);
+        }
+        let mut w = ApngWriter::new(Cursor::new(Vec::new()), 16, 12).unwrap();
+        w.push(first.clone(), 0).unwrap();
+        w.push(first.clone(), 100).unwrap();
+        w.push(first.clone(), 100).unwrap();
+        w.push(second.clone(), 100).unwrap();
+        assert!(matches!(w.push(Raster::filled(2, 2, Color::RED).unwrap(), 100), Err(ApngError::WrongSize)));
+        let (out, frames) = w.finish(100).unwrap();
+        assert_eq!(frames, 2, "the still frames were merged");
+        let bytes = out.into_inner();
+        let ((count, _), info) = apng_frames(&bytes);
+        assert_eq!(count, 2);
+        assert_eq!(info, vec![(0, 0, 16, 12, 300, 1000), (3, 2, 7, 6, 100, 1000)], "the second frame is the box round the change");
+
+        let played = apng_played(bytes);
+        assert_eq!(played[0].0.pixels(), first.pixels());
+        assert_eq!(played[1].0.pixels(), second.pixels(), "what didn't change is still there");
+    }
+
+    #[test]
+    fn an_animated_png_keeps_see_through_parts() {
+        let clear = Raster::filled(4, 4, Color::rgba(0, 0, 0, 0)).unwrap();
+        let mut dot = clear.clone();
+        dot.pixels_mut()[..4].copy_from_slice(&[255, 0, 0, 255]);
+        let mut w = ApngWriter::new(Cursor::new(Vec::new()), 4, 4).unwrap();
+        w.push(dot.clone(), 0).unwrap();
+        w.push(clear.clone(), 100).unwrap();
+        let (out, _) = w.finish(100).unwrap();
+        let played = apng_played(out.into_inner());
+        assert_eq!(played[0].0.pixels(), dot.pixels());
+        assert_eq!(played[1].0.pixels(), clear.pixels(), "the dot is cleared, not drawn over");
+    }
+
+    #[test]
+    fn an_animated_png_s_long_frames_keep_their_time() {
+        assert_eq!(apng_delay(0), (10, 1000));
+        assert_eq!(apng_delay(65_535), (65_535, 1000));
+        assert_eq!(apng_delay(90_000), (9_000, 100));
+        assert_eq!(apng_delay(u32::MAX), (u16::MAX, 100));
+        let mut w = ApngWriter::new(Cursor::new(Vec::new()), 2, 2).unwrap();
+        w.push(Raster::filled(2, 2, Color::RED).unwrap(), 0).unwrap();
+        let (out, frames) = w.finish(5 * 60 * 1000).unwrap();
+        assert_eq!(frames, 1);
+        let played = apng_played(out.into_inner());
+        assert_eq!(played.len(), 1);
+        assert_eq!(played[0].1, 5 * 60 * 1000, "one picture shown for five minutes");
+    }
+
+    #[test]
+    fn an_animated_png_s_size_is_capped_and_failures_are_reported() {
+        assert!(matches!(ApngWriter::new(Cursor::new(Vec::new()), 0, 10), Err(ApngError::TooLarge)));
+        assert!(matches!(ApngWriter::new(Cursor::new(Vec::new()), MAX_SIDE + 1, 10), Err(ApngError::TooLarge)));
+        assert!(matches!(ApngWriter::new(Cursor::new(Vec::new()), MAX_SIDE, MAX_SIDE), Err(ApngError::TooLarge)));
+        let w = ApngWriter::new(Cursor::new(Vec::new()), 4, 4).unwrap();
+        assert!(matches!(w.finish(100), Err(ApngError::NoFrames)));
+
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("the disk is full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Full {
+            fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+                Ok(0)
+            }
+        }
+        assert!(matches!(ApngWriter::new(Full, 4, 4), Err(ApngError::Write(_))));
+
+        /// Takes the header, then fails.
+        struct Fills(Vec<u8>);
+        impl Write for Fills {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0.len() > 100 {
+                    return Err(std::io::Error::other("the disk is full"));
+                }
+                self.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Fills {
+            fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> {
+                Ok(0)
+            }
+        }
+        let mut w = ApngWriter::new(Fills(Vec::new()), 64, 64).unwrap();
+        let pushed = w.push(noise(64, 64, 1), 0).and_then(|()| w.push(noise(64, 64, 2), 100));
+        assert!(pushed.is_err() || w.finish(100).is_err());
     }
 }

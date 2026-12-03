@@ -302,6 +302,23 @@ fn the_editors_other_windows_keep_their_words_inside_at_every_scale() {
         },
         crate::batch::show,
     ));
+    // Save as a Video, choosing and being made, a long name in a long folder.
+    let long = "C:/Users/someone/OneDrive - A Company With A Long Name/Pictures/ScreenGrabCraft/Capture 2026-11-25 09.41.07 of the quarterly report window, second monitor.apng";
+    wrong.extend(windows_check(
+        "save-as-video",
+        |ed| {
+            use crate::services::VideoFormat;
+            let formats = vec![VideoFormat::Mp4, VideoFormat::Gif, VideoFormat::Apng];
+            let choice = crate::save_as::StillChoice { path: long.into(), format: VideoFormat::Apng, seconds: 5, formats };
+            ed.still = Some(crate::save_as::StillStep::Choose(choice));
+        },
+        crate::save_as::show,
+    ));
+    wrong.extend(windows_check(
+        "save-as-video-making",
+        |ed| ed.still = Some(crate::save_as::StillStep::Making { job: crate::services::VideoExport::default(), path: long.into() }),
+        crate::save_as::show,
+    ));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

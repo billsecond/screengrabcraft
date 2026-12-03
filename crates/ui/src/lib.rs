@@ -29,6 +29,7 @@ pub mod qr;
 pub mod quick;
 pub mod recorder;
 pub mod reopen;
+pub mod save_as;
 pub mod selection;
 pub mod services;
 pub mod simplify;

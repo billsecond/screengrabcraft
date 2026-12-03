@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 
+use screengrabcraft_model::Raster;
+
 use crate::MediaError;
 use crate::av1::{Av1Encoder, Av1Settings, Coded};
 use crate::captions::Cue;
@@ -669,6 +671,190 @@ pub fn export_gif(
     Ok(Exported { width: w, height: h, frames, bytes: std::fs::metadata(out)?.len(), duration_us: length })
 }
 
+/// An animated PNG is made no larger than this, at this many pictures a second: full colour costs
+/// more than a GIF's palette, so it's for short clips.
+pub const APNG_MAX: (u32, u32) = (960, 540);
+pub const APNG_FPS: u32 = 10;
+
+/// An animated PNG of the recording as edited (no sound), in full colour and see-through wherever
+/// there's nothing (as [`export_mov`]), with captions (in timeline time) burned into the pictures
+/// if there are some. Written beside `out` first, then put in place; `progress` goes from 0 to
+/// 1000; setting `cancel` stops it and leaves nothing behind.
+#[allow(clippy::too_many_arguments)]
+pub fn export_apng(
+    rec: Arc<Recording>,
+    timeline: &Timeline,
+    captions: Option<Arc<Vec<Cue>>>,
+    media: Arc<dyn MediaStore>,
+    out: &Path,
+    s: ExportSettings,
+    progress: &AtomicU32,
+    cancel: &AtomicBool,
+) -> Result<Exported, MediaError> {
+    let length = timeline.length();
+    if length == 0 {
+        return Err(MediaError::Encode("there's nothing left to make an animated PNG of".to_string()));
+    }
+    let small = ExportSettings { max_width: s.max_width.min(APNG_MAX.0), max_height: s.max_height.min(APNG_MAX.1), ..s };
+    let (w, h) = video_size(&rec, &small);
+    let fps = u64::from(APNG_FPS.min(s.fps.max(1)));
+    let delay = u32::try_from(1000 / fps).unwrap_or(100);
+    let frames = length.saturating_mul(fps).div_ceil(1_000_000);
+    let part = out.with_extension("png.part");
+    let encode = |e: screengrabcraft_render::anim::ApngError| MediaError::Encode(e.to_string());
+    let mut apng = screengrabcraft_render::anim::ApngWriter::new(BufWriter::new(File::create(&part)?), w, h).map_err(encode)?;
+    let mut composer = Composer::new(rec, timeline, w, h);
+    composer.see_through = true;
+    composer.set_captions(captions);
+    composer.set_media(media);
+    let mut stopped = None;
+    for f in 0..frames {
+        if cancel.load(Ordering::SeqCst) {
+            stopped = Some(MediaError::Encode("cancelled".to_string()));
+            break;
+        }
+        let pic = composer.frame(timeline, f.saturating_mul(1_000_000) / fps);
+        if let Err(e) = apng.push(pic, if f == 0 { 0 } else { delay }) {
+            stopped = Some(encode(e));
+            break;
+        }
+        progress.store(u32::try_from(f.saturating_mul(1000) / frames.max(1)).unwrap_or(0).min(999), Ordering::SeqCst);
+    }
+    let written = match stopped {
+        Some(e) => Err(e),
+        None => apng.finish(delay).map_err(encode).and_then(|(file, _)| {
+            let file = file.into_inner().map_err(|e| MediaError::Io(e.into_error()))?;
+            file.sync_all()?;
+            Ok(())
+        }),
+    };
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    std::fs::rename(&part, out)?;
+    progress.store(1000, Ordering::SeqCst);
+    Ok(Exported { width: w, height: h, frames, bytes: std::fs::metadata(out)?.len(), duration_us: length })
+}
+
+/// What a still picture is made into: a video of it shown for a while.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StillAs {
+    Mp4(Codec),
+    Gif,
+    Apng,
+}
+
+/// A still picture's video is made no larger than this.
+pub const STILL_MAX: (u32, u32) = (1920, 1080);
+/// Pictures a second in a still picture's MP4 (they're all the same).
+const STILL_FPS: u32 = 10;
+/// The longest video made of a still picture.
+pub const STILL_MAX_US: u64 = 10 * 60 * 1_000_000;
+
+/// The picture on white, for a video (which has nothing see-through).
+fn on_white(pic: &Raster) -> Raster {
+    let mut out = pic.clone();
+    for px in out.pixels_mut().as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        for c in &mut px[..3] {
+            *c = u8::try_from((u32::from(*c) * a + 255 * (255 - a) + 127) / 255).unwrap_or(255);
+        }
+        px[3] = 255;
+    }
+    out
+}
+
+/// A video of a still picture (the Image Editor's, annotations drawn), shown for `length_us`: an
+/// MP4 (the picture on white), or a GIF or animated PNG of one frame lasting that long (see-through
+/// parts kept). Made no larger than [`STILL_MAX`]. Written beside `out` first, then put in place;
+/// `progress` goes from 0 to 1000; setting `cancel` stops it and leaves nothing behind.
+pub fn export_picture(
+    pic: &Raster,
+    made: StillAs,
+    length_us: u64,
+    out: &Path,
+    progress: &AtomicU32,
+    cancel: &AtomicBool,
+) -> Result<Exported, MediaError> {
+    let length_us = length_us.clamp(100_000, STILL_MAX_US);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(MediaError::Encode("cancelled".to_string()));
+    }
+    let (w, h) = compose::fit(pic.width(), pic.height(), STILL_MAX.0, STILL_MAX.1);
+    let resize = |pic: &Raster| screengrabcraft_render::effects::resize(pic, w, h).map_err(|e| MediaError::Encode(e.to_string()));
+    let length_ms = u32::try_from(length_us / 1000).unwrap_or(u32::MAX);
+    match made {
+        StillAs::Mp4(codec) => {
+            // A recording of one frame, made into a video as any recording is.
+            let flat = on_white(pic);
+            let header = crate::recording::Header {
+                version: 1,
+                created: String::new(),
+                fps: STILL_FPS,
+                streams: vec![crate::recording::StreamInfo {
+                    id: 0,
+                    kind: StreamKind::Screen,
+                    name: String::new(),
+                    width: flat.width(),
+                    height: flat.height(),
+                    channels: 0,
+                }],
+            };
+            let recording = |e: crate::recording::RecordingError| MediaError::Encode(e.to_string());
+            let mut rec = crate::recording::RecordingWriter::new(Vec::new(), &header).map_err(recording)?;
+            rec.video_frame(0, 0, &flat).map_err(recording)?;
+            let rec = Arc::new(Recording::open(Box::new(rec.finish(length_us).map_err(recording)?)).map_err(recording)?);
+            let timeline = Timeline::new(&rec);
+            let s = ExportSettings { max_width: STILL_MAX.0, max_height: STILL_MAX.1, fps: STILL_FPS, codec, ..ExportSettings::default() };
+            export_with(rec, &timeline, None, Arc::new(crate::layer_draw::NoMedia), out, s, progress, cancel)
+        }
+        StillAs::Gif => {
+            let part = out.with_extension("gif.part");
+            let encode = |e: screengrabcraft_render::anim::GifError| MediaError::Encode(e.to_string());
+            let written = File::create(&part).map_err(MediaError::from).and_then(|file| {
+                let mut gif = screengrabcraft_render::anim::GifWriter::new(BufWriter::new(file), w, h).map_err(encode)?;
+                gif.push(resize(pic)?, 0).map_err(encode)?;
+                let (file, _) = gif.finish(length_ms).map_err(encode)?;
+                file.into_inner().map_err(|e| MediaError::Io(e.into_error()))?.sync_all()?;
+                Ok(())
+            });
+            put_in_place(written, &part, out, w, h, length_us, progress)
+        }
+        StillAs::Apng => {
+            let part = out.with_extension("png.part");
+            let encode = |e: screengrabcraft_render::anim::ApngError| MediaError::Encode(e.to_string());
+            let written = File::create(&part).map_err(MediaError::from).and_then(|file| {
+                let mut apng = screengrabcraft_render::anim::ApngWriter::new(BufWriter::new(file), w, h).map_err(encode)?;
+                apng.push(resize(pic)?, 0).map_err(encode)?;
+                let (file, _) = apng.finish(length_ms).map_err(encode)?;
+                file.into_inner().map_err(|e| MediaError::Io(e.into_error()))?.sync_all()?;
+                Ok(())
+            });
+            put_in_place(written, &part, out, w, h, length_us, progress)
+        }
+    }
+}
+
+/// A one-frame video written to `part` put in place at `out`, or `part` taken away if it failed.
+fn put_in_place(
+    written: Result<(), MediaError>,
+    part: &Path,
+    out: &Path,
+    w: u32,
+    h: u32,
+    length_us: u64,
+    progress: &AtomicU32,
+) -> Result<Exported, MediaError> {
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(part);
+        return Err(e);
+    }
+    std::fs::rename(part, out)?;
+    progress.store(1000, Ordering::SeqCst);
+    Ok(Exported { width: w, height: h, frames: 1, bytes: std::fs::metadata(out)?.len(), duration_us: length_us })
+}
+
 /// A see-through video of the recording as edited: a QuickTime movie of PNG pictures (see
 /// [`crate::mov`]), see-through wherever there's nothing (the screen hidden, the camera's
 /// background taken away, round the titles and callouts), no sound. Captions (in timeline time)
@@ -953,6 +1139,209 @@ mod tests {
             .is_err()
         );
         assert!(!gone.exists() && !gone.with_extension("gif.part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An animated PNG as a decoder plays it: each frame's picture and how long it's shown (ms),
+    /// and how many times it plays (0: round and round).
+    fn apng_played(bytes: &[u8]) -> (Vec<(Raster, u32)>, u32) {
+        use image::AnimationDecoder;
+        let plays = {
+            // acTL: length, name, frames, plays.
+            let at = bytes.windows(4).position(|w| w == b"acTL").unwrap();
+            u32::from_be_bytes(bytes[at + 8..at + 12].try_into().unwrap())
+        };
+        let dec = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).unwrap().apng().unwrap();
+        let frames = dec
+            .into_frames()
+            .map(|f| {
+                let f = f.unwrap();
+                let (num, den) = f.delay().numer_denom_ms();
+                let img = f.into_buffer();
+                (Raster::new(img.width(), img.height(), img.into_raw()).unwrap(), num / den.max(1))
+            })
+            .collect();
+        (frames, plays)
+    }
+
+    #[test]
+    fn an_animated_png_is_made_of_the_edited_pictures_and_cancelling_leaves_nothing() {
+        let rec = recording(3);
+        let mut tl = Timeline::new(&rec);
+        tl.cut(0, 1_000_000).unwrap();
+        let dir = dir("apng");
+        let out = dir.join("clip.png");
+        let progress = AtomicU32::new(0);
+        let media: Arc<dyn MediaStore> = Arc::new(crate::layer_draw::NoMedia);
+        let s = ExportSettings::default();
+        let done = export_apng(rec.clone(), &tl, None, media.clone(), &out, s, &progress, &AtomicBool::new(false)).unwrap();
+        assert_eq!((done.width, done.height, done.frames), (96, 60, 20), "two seconds at ten a second");
+        assert_eq!(progress.load(Ordering::SeqCst), 1000);
+        assert!(!out.with_extension("png.part").exists());
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let (frames, plays) = apng_played(&bytes);
+        assert_eq!(plays, 0, "it plays round and round");
+        assert_eq!(frames.len(), 20, "the box moves in every frame");
+        assert!(frames.iter().all(|(_, ms)| *ms == 100), "a tenth of a second each");
+        assert_eq!((frames[0].0.width(), frames[0].0.height()), (96, 60));
+        // Full colour: the box's own purple, not a palette's nearest.
+        assert!(frames[5].0.pixels().chunks(4).any(|p| p == [0x4E, 0x3C, 0xA8, 255]));
+
+        // A still stretch is one frame shown for longer.
+        let mut still = Timeline::new(&rec);
+        still.set_muted(0, true).unwrap();
+        still.place(crate::layers::template("title-box").unwrap().item, None, 0).unwrap();
+        let titled = dir.join("title.png");
+        let done = export_apng(rec.clone(), &still, None, media.clone(), &titled, s, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        let (frames, _) = apng_played(&std::fs::read(&titled).unwrap());
+        assert!(frames.len() < done.frames as usize, "{} of {}", frames.len(), done.frames);
+        assert_eq!(frames.iter().map(|f| u64::from(f.1)).sum::<u64>(), done.frames * 100, "no time lost");
+        // See-through round the title, as a see-through movie is.
+        let mid = &frames[frames.len() / 2].0;
+        assert!(mid.pixels().chunks(4).filter(|p| p[3] == 0).count() > 1000);
+        assert!(mid.pixels().chunks(4).any(|p| p[3] == 255));
+
+        let gone = dir.join("gone.png");
+        assert!(export_apng(rec.clone(), &tl, None, media.clone(), &gone, s, &AtomicU32::new(0), &AtomicBool::new(true)).is_err());
+        assert!(!gone.exists() && !gone.with_extension("png.part").exists());
+        let nowhere = dir.join("no such folder").join("clip.png");
+        assert!(export_apng(rec, &tl, None, media, &nowhere, s, &AtomicU32::new(0), &AtomicBool::new(false)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A made-up screen: a window with a card that slides across and a bar that fills.
+    fn showcase(secs: u64) -> Arc<Recording> {
+        let (w, h) = (640u32, 360u32);
+        let streams = vec![StreamInfo { id: 0, kind: StreamKind::Screen, name: String::new(), width: w, height: h, channels: 0 }];
+        let mut rec = RecordingWriter::new(Vec::new(), &Header { version: 1, created: String::new(), fps: 10, streams }).unwrap();
+        let fill = |pic: &mut Raster, x0: u32, y0: u32, x1: u32, y1: u32, c: [u8; 3]| {
+            for y in y0..y1.min(h) {
+                for x in x0..x1.min(w) {
+                    let i = ((y * w + x) * 4) as usize;
+                    pic.pixels_mut()[i..i + 3].copy_from_slice(&c);
+                }
+            }
+        };
+        for t in 0..secs * 10 {
+            let mut pic = Raster::filled(w, h, Color::rgb(0xE8, 0xEC, 0xF2)).unwrap();
+            fill(&mut pic, 40, 30, 600, 330, [0xFF, 0xFF, 0xFF]);
+            fill(&mut pic, 40, 30, 600, 62, [0x2B, 0x3A, 0x55]);
+            for (i, c) in [[0xFF, 0x5F, 0x57], [0xFE, 0xBC, 0x2E], [0x28, 0xC8, 0x40]].into_iter().enumerate() {
+                let x = 56 + i as u32 * 22;
+                fill(&mut pic, x, 40, x + 12, 52, c);
+            }
+            let x = 60 + (t * 12 % 380) as u32;
+            fill(&mut pic, x, 100, x + 140, 200, [0x4E, 0x3C, 0xA8]);
+            fill(&mut pic, x + 16, 120, x + 110, 132, [0xFF, 0xFF, 0xFF]);
+            fill(&mut pic, x + 16, 144, x + 80, 152, [0xC9, 0xC2, 0xEE]);
+            let bar = 60 + (t * 520 / (secs * 10).max(1)) as u32;
+            fill(&mut pic, 60, 270, 580, 290, [0xDD, 0xE2, 0xEA]);
+            fill(&mut pic, 60, 270, bar, 290, [0x1F, 0x9D, 0x55]);
+            rec.video_frame(0, t * 100_000, &pic).unwrap();
+        }
+        Arc::new(Recording::open(Box::new(rec.finish(secs * 1_000_000).unwrap())).unwrap())
+    }
+
+    /// An animated PNG from a made-up timeline, for the eye (SGC_SHOTS=<folder>).
+    #[test]
+    fn an_animated_png_for_the_eye() {
+        let Ok(shots) = std::env::var("SGC_SHOTS") else { return };
+        let rec = showcase(4);
+        let mut tl = Timeline::new(&rec);
+        tl.place(crate::layers::template("title-box").unwrap().item, None, 0).unwrap();
+        let out = PathBuf::from(shots).join("export.apng");
+        let s = ExportSettings::default();
+        let done = export_apng(rec, &tl, None, Arc::new(crate::layer_draw::NoMedia), &out, s, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!((done.width, done.height), (640, 360));
+        let (frames, plays) = apng_played(&std::fs::read(&out).unwrap());
+        assert_eq!((frames.len(), plays), (40, 0));
+    }
+
+    /// A made-up picture with annotations' colours and a see-through corner.
+    fn picture() -> Raster {
+        let mut pic = Raster::filled(200, 120, Color::WHITE).unwrap();
+        for y in 0..120usize {
+            for x in 0..200usize {
+                let i = (y * 200 + x) * 4;
+                if (40..160).contains(&x) && (50..56).contains(&y) {
+                    pic.pixels_mut()[i..i + 4].copy_from_slice(&[0xE5, 0x39, 0x35, 255]);
+                } else if x < 20 && y < 20 {
+                    pic.pixels_mut()[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        pic
+    }
+
+    #[test]
+    fn a_picture_becomes_a_short_video_as_an_animated_png_or_gif() {
+        use image::AnimationDecoder;
+        let pic = picture();
+        let dir = dir("still");
+
+        let out = dir.join("picture.apng");
+        let progress = AtomicU32::new(0);
+        let done = export_picture(&pic, StillAs::Apng, 5_000_000, &out, &progress, &AtomicBool::new(false)).unwrap();
+        assert_eq!((done.width, done.height, done.frames, done.duration_us), (200, 120, 1, 5_000_000));
+        assert_eq!(progress.load(Ordering::SeqCst), 1000);
+        let (frames, plays) = apng_played(&std::fs::read(&out).unwrap());
+        assert_eq!((frames.len(), plays), (1, 0));
+        assert_eq!(frames[0].1, 5000, "shown for five seconds");
+        assert_eq!(frames[0].0.pixels(), pic.pixels(), "the picture as it is, see-through corner and all");
+        assert!(!out.with_extension("png.part").exists());
+
+        let out = dir.join("picture.gif");
+        let done = export_picture(&pic, StillAs::Gif, 3_000_000, &out, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!((done.width, done.height, done.frames), (200, 120, 1));
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.starts_with(b"GIF89a"));
+        let frames: Vec<_> = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).unwrap().into_frames().map(|f| f.unwrap()).collect();
+        assert_eq!(frames.len(), 1);
+        let (num, den) = frames[0].delay().numer_denom_ms();
+        assert_eq!(num / den.max(1), 3000, "shown for three seconds");
+        assert_eq!((frames[0].buffer().width(), frames[0].buffer().height()), (200, 120));
+        assert!(!out.with_extension("gif.part").exists());
+
+        // A big picture is made smaller; a long one shorter.
+        let big = Raster::filled(3840, 2160, Color::rgb(0x4E, 0x3C, 0xA8)).unwrap();
+        let out = dir.join("big.apng");
+        let done = export_picture(&big, StillAs::Apng, u64::MAX, &out, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!((done.width, done.height, done.duration_us), (1920, 1080, STILL_MAX_US));
+
+        // Nowhere to write, or cancelled: an error, never a panic, and nothing left behind.
+        for made in [StillAs::Apng, StillAs::Gif, StillAs::Mp4(Codec::Av1)] {
+            let nowhere = dir.join("no such folder").join("picture.out");
+            assert!(export_picture(&pic, made, 1_000_000, &nowhere, &AtomicU32::new(0), &AtomicBool::new(false)).is_err(), "{made:?}");
+            let gone = dir.join("gone.out");
+            assert!(export_picture(&pic, made, 1_000_000, &gone, &AtomicU32::new(0), &AtomicBool::new(true)).is_err(), "{made:?}");
+            assert!(!gone.exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picture_becomes_a_short_mp4() {
+        let pic = picture();
+        let dir = dir("still-mp4");
+        let mut codecs = vec![Codec::Av1];
+        if Codec::H264.available() {
+            codecs.push(Codec::H264);
+        }
+        for codec in codecs {
+            let out = dir.join(format!("picture-{codec:?}.mp4"));
+            let progress = AtomicU32::new(0);
+            let done = export_picture(&pic, StillAs::Mp4(codec), 2_000_000, &out, &progress, &AtomicBool::new(false)).unwrap();
+            assert_eq!((done.width, done.height), (200, 120), "{codec:?}");
+            assert_eq!(done.frames, 20, "two seconds at ten a second ({codec:?})");
+            assert_eq!(progress.load(Ordering::SeqCst), 1000);
+            let bytes = std::fs::read(&out).unwrap();
+            let top = top_boxes(&bytes);
+            assert!(["ftyp", "moov", "mdat"].iter().all(|b| top.iter().any(|t| t == b)), "{codec:?}: {top:?}");
+            let has = |tag: &[u8]| bytes.windows(4).any(|w| w == tag);
+            assert!(has(if codec == Codec::H264 { b"avc1" } else { b"av01" }), "{codec:?}");
+            assert!(!out.with_extension("mp4.part").exists());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
