@@ -454,12 +454,10 @@ pub fn zoomed(src: &Raster, view: crate::zoom::View, w: u32, h: u32) -> Option<R
     }
     let (left, top, vw, vh) = view.pixels(sw, sh);
     if vw >= w as f32 && vh >= h as f32 {
-        // Made smaller: cut out the whole pixels of the view, then averaged down.
-        let (x, y) = (left.floor() as u32, top.floor() as u32);
-        let cw = (vw.round() as u32).clamp(1, sw.saturating_sub(x).max(1));
-        let ch = (vh.round() as u32).clamp(1, sh.saturating_sub(y).max(1));
-        let part = src.crop(x, y, cw, ch)?;
-        return scale(&part, w, h);
+        // Made smaller: each new pixel the average of exactly the part of the view it covers,
+        // from where the view begins (not the whole pixel before it), so a zoom easing in or out
+        // or gliding along keeps letters even and moves smoothly rather than a pixel at a time.
+        return resample(src, (left, top, vw, vh), w as usize, h as usize);
     }
     let px = src.pixels();
     let (fx, fy) = (vw / w as f32, vh / h as f32);
@@ -494,34 +492,88 @@ pub fn zoomed(src: &Raster, view: crate::zoom::View, w: u32, h: u32) -> Option<R
 /// Resizes by averaging the pixels each new one covers (sharp text stays readable when made
 /// smaller), or by taking the nearest when made larger.
 pub fn scale(src: &Raster, w: u32, h: u32) -> Option<Raster> {
+    let (sw, sh) = (src.width() as f32, src.height() as f32);
+    resample(src, (0.0, 0.0, sw, sh), w as usize, h as usize)
+}
+
+/// For one side: which source pixels each of `n` new pixels is made of, and how much of each,
+/// when they show `len` source pixels from `from` (of `sn`).
+///
+/// Made smaller, a new pixel is every source pixel it covers, each weighed by how much of it it
+/// covers (the whole ones fully, the two at its ends their part). Averaging whole pixels only
+/// (every new pixel one or two of them, unevenly, at most sizes) left some strokes of a letter
+/// solid and others half there, and text looked broken up. Made larger, the nearest.
+fn taps(from: f32, len: f32, n: usize, sn: usize) -> Vec<(usize, Vec<f32>)> {
+    let last = sn.saturating_sub(1);
+    let step = len / n.max(1) as f32;
+    let fine = from.is_finite() && step.is_finite() && step > 0.0;
+    (0..n)
+        .map(|i| {
+            if !fine {
+                return (0, vec![1.0]);
+            }
+            let a = (from + i as f32 * step).clamp(0.0, sn as f32);
+            if step <= 1.0 {
+                return ((a.floor() as usize).min(last), vec![1.0]);
+            }
+            let b = (a + step).clamp(0.0, sn as f32);
+            let first = (a.floor() as usize).min(last);
+            let end = (b.ceil() as usize).clamp(first + 1, sn.max(first + 1));
+            let mut weights: Vec<f32> = (first..end).map(|k| (b.min(k as f32 + 1.0) - a.max(k as f32)).max(0.0)).collect();
+            let sum: f32 = weights.iter().sum();
+            if sum > 0.0 {
+                weights.iter_mut().for_each(|w| *w /= sum);
+            } else {
+                weights = vec![1.0];
+            }
+            (first, weights)
+        })
+        .collect()
+}
+
+/// The part `(left, top, width, height)` (in `src`'s pixels, not necessarily whole ones) of
+/// `src`, made `w × h`, through [`taps`] on each side.
+fn resample(src: &Raster, part: (f32, f32, f32, f32), w: usize, h: usize) -> Option<Raster> {
     let (sw, sh) = (src.width() as usize, src.height() as usize);
-    let (w, h) = (w as usize, h as usize);
     if sw == 0 || sh == 0 || w == 0 || h == 0 {
         return None;
     }
+    let (left, top, vw, vh) = part;
+    let cols = taps(left, vw, w, sw);
+    let rows = taps(top, vh, h, sh);
     let px = src.pixels();
-    let span = |i: usize, n: usize, sn: usize| {
-        let a = i * sn / n;
-        let b = ((i + 1) * sn / n).max(a + 1).min(sn);
-        (a, b)
-    };
-    let cols: Vec<(usize, usize)> = (0..w).map(|x| span(x, w, sw)).collect();
-    let mut out = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        let (y0, y1) = span(y, h, sh);
-        for &(x0, x1) in &cols {
-            let mut acc = [0u32; 4];
-            for sy in y0..y1 {
-                let row = px.get(sy * sw * 4 + x0 * 4..sy * sw * 4 + x1 * 4).unwrap_or_default();
-                for p in row.as_chunks::<4>().0 {
-                    for (a, v) in acc.iter_mut().zip(p) {
-                        *a += u32::from(*v);
+    let stride = sw.checked_mul(4)?;
+    // One source row made `w` wide; a row shared by two new rows (where one ends and the next
+    // begins) is made once.
+    let mut line = vec![0.0f32; w.checked_mul(4)?];
+    let mut line_of: Option<usize> = None;
+    let mut acc = vec![0.0f32; w * 4];
+    let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+    for (first, weights) in &rows {
+        acc.iter_mut().for_each(|a| *a = 0.0);
+        for (k, wy) in weights.iter().enumerate() {
+            let sy = first + k;
+            if line_of != Some(sy) {
+                let row = px.get(sy * stride..(sy + 1) * stride).unwrap_or_default();
+                for ((firstx, wx), dst) in cols.iter().zip(line.as_chunks_mut::<4>().0) {
+                    let mut sum = [0.0f32; 4];
+                    for (j, weight) in wx.iter().enumerate() {
+                        let at = (firstx + j) * 4;
+                        if let Some(p) = row.get(at..at + 4) {
+                            for (s, v) in sum.iter_mut().zip(p) {
+                                *s += f32::from(*v) * weight;
+                            }
+                        }
                     }
+                    *dst = sum;
                 }
+                line_of = Some(sy);
             }
-            let n = ((y1 - y0) * (x1 - x0)).max(1) as u32;
-            out.extend(acc.iter().map(|a| ((a + n / 2) / n) as u8));
+            for (a, l) in acc.iter_mut().zip(&line) {
+                *a += l * wy;
+            }
         }
+        out.extend(acc.iter().map(|a| a.round().clamp(0.0, 255.0) as u8));
     }
     Raster::new(w as u32, h as u32, out).ok()
 }
@@ -1395,6 +1447,45 @@ mod tests {
             w.pointer(&Sample { t: t * 100_000, x: 20.0 + t as f32 * 8.0, y: 100.0, flags, shape: 1 }).unwrap();
         }
         Arc::new(Recording::open(Box::new(w.finish(3_000_000).unwrap())).unwrap())
+    }
+
+    /// The owner, playing a video back: "it shows the text broken up". Made smaller by 4 to 3 (a
+    /// 2560-wide screen shown 1920 wide), a line a pixel thin keeps the same weight wherever it
+    /// falls; averaging whole pixels only made it solid in some places and half there in others,
+    /// so letters came out uneven. A zoom easing in or out, or panning, shows the same evenness.
+    #[test]
+    fn text_made_smaller_keeps_every_stroke_the_same_weight() {
+        let ink = |out: &Raster| -> f32 { (0..out.width()).map(|x| 255.0 - f32::from(out.pixel(x, 0).map_or(255, |p| p.r))).sum() };
+        let line_at = |x0: u32| {
+            let px: Vec<u8> = (0..24u32).flat_map(|x| if x == x0 { [0u8, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
+            Raster::new(24, 1, px).unwrap()
+        };
+        let inks: Vec<f32> = (0..24).map(|x0| ink(&scale(&line_at(x0), 18, 1).unwrap())).collect();
+        let (lo, hi) = inks.iter().fold((f32::MAX, 0.0f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        assert!(hi - lo <= 2.0, "the line's weight wherever it falls: {inks:?}");
+        assert!((lo - 255.0 * 18.0 / 24.0).abs() <= 2.0, "and its weight is its share: {inks:?}");
+        // A zoom part of the way in, starting part of the way into a pixel: the same.
+        let view = |x0: f32| crate::zoom::View { x: x0 / 24.0, y: 0.0, w: 20.5 / 24.0, h: 1.0 };
+        let zoomed_inks: Vec<f32> = (2..18).map(|x0| ink(&zoomed(&line_at(x0), view(0.3), 15, 1).unwrap())).collect();
+        let (lo, hi) = zoomed_inks.iter().fold((f32::MAX, 0.0f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        assert!(hi - lo <= 2.0, "zoomed: {zoomed_inks:?}");
+        // Made larger: the nearest pixel, as before; the same size: the same picture.
+        let up = scale(&line_at(1), 48, 1).unwrap();
+        assert_eq!((up.pixel(2, 0).unwrap().r, up.pixel(3, 0).unwrap().r, up.pixel(4, 0).unwrap().r), (0, 0, 255));
+        assert_eq!(scale(&line_at(5), 24, 1).unwrap(), line_at(5));
+    }
+
+    /// Junk sizes and views are an error or an empty picture, never a panic.
+    #[test]
+    fn scaling_junk_is_said_not_panicked_over() {
+        let pic = Raster::filled(7, 5, Color::WHITE).unwrap();
+        assert!(scale(&pic, 0, 3).is_none());
+        for v in [f32::NAN, f32::INFINITY, -3.0, 1e30, 0.0] {
+            let view = crate::zoom::View { x: v, y: v, w: v, h: v };
+            let _ = zoomed(&pic, view, 3, 2);
+            let _ = resample(&pic, (v, v, v, v), 3, 2);
+        }
+        assert!(scale(&pic, 9000, 1).is_some());
     }
 
     #[test]
