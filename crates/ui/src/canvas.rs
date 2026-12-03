@@ -255,11 +255,11 @@ fn shape_for(kind: Kind, start: Pt, now: Pt, shift: bool, opts: ShapeOptions, st
         Kind::Highlight => Shape::highlight(boxed(false)),
         Kind::Text => Shape::Text { rect: boxed(false), text: String::new() },
         Kind::Callout => {
-            // The tail goes where the tool says, as far as the picture goes.
-            let rect = boxed(false);
-            let form = opts.form.unwrap_or_default();
-            let tail = area.nearest(opts.tail.unwrap_or_default().place(form, rect));
-            Shape::Callout { rect, tail, text: String::new(), form, tails: Vec::new() }
+            // Pressed on what it points at, dragged to where its box goes: the tail's tip where
+            // the drag began, the box where it is now (Shift turns the tail in steps of 45°).
+            let tail = area.nearest(start);
+            let rect = callout_box(tail, line_end(), image);
+            Shape::Callout { rect, tail, text: String::new(), form: opts.form.unwrap_or_default(), tails: Vec::new() }
         }
         Kind::Step => Shape::step(now, step),
         Kind::Blur => Shape::Blur { rect: boxed(false) },
@@ -269,6 +269,37 @@ fn shape_for(kind: Kind, start: Pt, now: Pt, shift: bool, opts: ShapeOptions, st
         Kind::Stamp => Shape::Stamp { rect: boxed(true), stamp: opts.stamp.unwrap_or_default() },
         Kind::Image => Shape::Rect { rect: boxed(false), radius: 0.0 },
     }
+}
+
+/// How far a callout has to be dragged from what it points at before its box comes out, in the
+/// picture's pixels. A shorter drag is a click (the box placed the tool's way round the tail).
+const CALLOUT_DRAG: f32 = 12.0;
+
+/// The size of a new callout's box on a picture `w` by `h`.
+fn callout_size(w: f32, h: f32) -> (f32, f32) {
+    ((w * 0.25).clamp(160.0, 300.0).min(w), 80.0f32.min(h * 0.4))
+}
+
+/// The box of a callout pointing at `tail`, dragged out to `to`: the size a click makes, with the
+/// side facing the tail at `to`, so the box comes out where the pointer is and the tail runs from
+/// it back to where the drag began, and kept on the picture. Too short a drag gives an empty box
+/// (`big_enough` then makes it a click).
+fn callout_box(tail: Pt, to: Pt, image: (f32, f32)) -> Rect {
+    let (w, h) = image;
+    let (bw, bh) = callout_size(w, h);
+    let d = to.sub(tail);
+    let len = d.length();
+    let usable = len.is_finite() && len >= CALLOUT_DRAG && bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0;
+    if !usable {
+        return Rect::new(tail.x, tail.y, 0.0, 0.0);
+    }
+    let (ux, uy) = (d.x / len, d.y / len);
+    // From the box's middle, the way back to the tail leaves the box at `to`.
+    let t = (bw / 2.0 / ux.abs().max(1e-6)).min(bh / 2.0 / uy.abs().max(1e-6));
+    let (cx, cy) = (to.x + ux * t, to.y + uy * t);
+    let x = (cx - bw / 2.0).min(w - bw).max(0.0);
+    let y = (cy - bh / 2.0).min(h - bh).max(0.0);
+    Rect::new(x, y, bw, bh)
 }
 
 /// Whether a just-drawn shape is big enough to keep.
@@ -1062,7 +1093,7 @@ fn input(ed: &mut Editor, ui: &mut Ui, resp: &egui::Response) {
                 ed.session.commit();
                 ed.start_editing(id);
             }
-            Some(Drag::Create { id, kind, .. }) => {
+            Some(Drag::Create { id, kind, start }) => {
                 let keep = ed.session.doc.get(id).is_some_and(|o| big_enough(&o.shape));
                 if keep {
                     // A text box dragged out gets its text typed at once.
@@ -1086,8 +1117,10 @@ fn input(ed: &mut Editor, ui: &mut Ui, resp: &egui::Response) {
                     }
                 } else {
                     ed.session.cancel();
-                    // Too small to be a drag: treat it as a click.
-                    click(ed, &ctx, press, shift);
+                    // Too small to be a drag: treat it as a click, where it began (the press is
+                    // forgotten once the button is up).
+                    let at = press.or_else(|| Some(ed.view.to_screen(start)));
+                    click(ed, &ctx, at, shift);
                 }
             }
             Some(Drag::Rotate { ids, .. }) => {
@@ -1580,7 +1613,7 @@ fn click(ed: &mut Editor, ctx: &egui::Context, at: Option<Pos2>, shift: bool) {
                     // The tail at the click, the box placed for the tail to point the tool's way.
                     let opts = ed.tool_options(Kind::Callout);
                     let form = opts.form.unwrap_or_default();
-                    let (bw, bh) = ((w * 0.25).clamp(160.0, 300.0).min(w), 80.0f32.min(h * 0.4));
+                    let (bw, bh) = callout_size(w, h);
                     let off = opts.tail.unwrap_or_default().offset(form, bw, bh);
                     let x = (p.x - off.x).min(w - bw).max(0.0);
                     let y = (p.y - off.y).min(h - bh).max(0.0);
