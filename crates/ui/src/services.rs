@@ -88,6 +88,9 @@ pub enum VideoFormat {
     Mp4Av1,
     /// An animated GIF: no sound, smaller pictures; for short clips.
     Gif,
+    /// An animated PNG: no sound, smaller pictures in full colour (see-through where there's
+    /// nothing); for short clips.
+    Apng,
     /// A see-through video: a QuickTime movie of PNG pictures, clear wherever there's nothing
     /// (the screen hidden, the camera's background taken away); no sound. For putting over
     /// another video in a video editor.
@@ -101,13 +104,15 @@ pub enum VideoFormat {
 impl VideoFormat {
     /// Every kind there is, as the Export window lists them (those this computer can't make are
     /// greyed out there).
-    pub const ALL: [VideoFormat; 6] = [VideoFormat::Mp4, VideoFormat::Mp4Av1, VideoFormat::Gif, VideoFormat::Mov, VideoFormat::M4a, VideoFormat::Wav];
+    pub const ALL: [VideoFormat; 7] =
+        [VideoFormat::Mp4, VideoFormat::Mp4Av1, VideoFormat::Gif, VideoFormat::Apng, VideoFormat::Mov, VideoFormat::M4a, VideoFormat::Wav];
 
     pub fn label(self) -> &'static str {
         match self {
             VideoFormat::Mp4 => "MP4 video: plays everywhere (H.264)",
             VideoFormat::Mp4Av1 => "MP4 video: smaller, newer players only (AV1)",
             VideoFormat::Gif => "Animated GIF: no sound, for short clips",
+            VideoFormat::Apng => "Animated PNG: no sound, full colour, for short clips",
             VideoFormat::Mov => "See-through video: MOV of PNG pictures, no sound",
             VideoFormat::M4a => "Just the sound: M4A (AAC, small)",
             VideoFormat::Wav => "Just the sound: WAV (as heard, not compressed)",
@@ -127,6 +132,7 @@ impl VideoFormat {
         match self {
             VideoFormat::Mp4 | VideoFormat::Mp4Av1 => "mp4",
             VideoFormat::Gif => "gif",
+            VideoFormat::Apng => "png",
             VideoFormat::Mov => "mov",
             VideoFormat::M4a => "m4a",
             VideoFormat::Wav => "wav",
@@ -138,6 +144,7 @@ impl VideoFormat {
         match self {
             VideoFormat::Mp4 | VideoFormat::Mp4Av1 => ("MP4 video", &["mp4"]),
             VideoFormat::Gif => ("Animated GIF", &["gif"]),
+            VideoFormat::Apng => ("Animated PNG", &["png", "apng"]),
             VideoFormat::Mov => ("QuickTime movie", &["mov"]),
             VideoFormat::M4a => ("M4A sound", &["m4a"]),
             VideoFormat::Wav => ("WAV sound", &["wav"]),
@@ -146,7 +153,7 @@ impl VideoFormat {
 
     /// Whether it has a sound track (and so whether subtitles beside it make sense).
     pub fn has_sound(self) -> bool {
-        !matches!(self, VideoFormat::Gif | VideoFormat::Mov)
+        !matches!(self, VideoFormat::Gif | VideoFormat::Apng | VideoFormat::Mov)
     }
 
     /// Whether it has pictures (and so whether captions can be put on them).
@@ -177,6 +184,19 @@ pub struct VideoJob {
     pub subtitles: bool,
     /// The media bin's pictures and sound, for the layers' items.
     pub media: std::sync::Arc<dyn screengrabcraft_media::layer_draw::MediaStore>,
+}
+
+/// A picture (the Image Editor's, its annotations drawn) made into a short video of it: the
+/// picture shown for a while, no sound.
+#[derive(Clone)]
+pub struct PictureVideoJob {
+    pub picture: Raster,
+    /// What it's made as: an MP4 (H.264 or AV1), an animated GIF or an animated PNG.
+    pub format: VideoFormat,
+    /// How long the picture is shown.
+    pub length_ms: u32,
+    /// Where it goes (picked in the save dialog: a file there is replaced).
+    pub out: String,
 }
 
 /// What the owner keeps to use again, each kind in a folder of its own in the settings folder.
@@ -438,6 +458,17 @@ pub trait Services {
 
     /// Starts making a video (on a thread of the host's).
     fn export_video(&self, _job: VideoJob) -> Result<VideoExport, String> {
+        Err("videos are made by the editor on the desktop".to_string())
+    }
+
+    /// What a picture can be made into as a video here, for the Image Editor's Save As (one MP4,
+    /// an animated GIF, an animated PNG; none in a browser).
+    fn picture_video_formats(&self) -> Vec<VideoFormat> {
+        Vec::new()
+    }
+
+    /// Starts making a short video of a picture (on a thread of the host's).
+    fn export_picture_video(&self, _job: PictureVideoJob) -> Result<VideoExport, String> {
         Err("videos are made by the editor on the desktop".to_string())
     }
 
