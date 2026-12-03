@@ -1,3 +1,18 @@
+## What's new in 0.1.66
+
+### Video
+
+- **The video follows the pointer:** Follow the Pointer (in the Library's Zoom and Pan, and the Edit menu) zooms the video in where the pointer works or clicks, drifts along with it, and eases back out to the whole screen when the pointer goes far or rests, then glides in on the next place. Every move is smooth, small wiggles of the pointer don't move it, and the view never leaves the picture. How close and how smooth are yours to set, and running it again replaces the last result.
+- **Videos as animated PNG:** Export Video can make an animated PNG, in full colour, with see-through parts kept.
+
+### Saving
+
+- **One Save As for pictures and videos:** both editors have a Save As button (Ctrl+Shift+S) that lists everything they can make. In the Image Editor that's the project, every picture type, and a short video of the picture (MP4, animated GIF or animated PNG, 1 to 60 seconds). In the Video Editor it's every video type, or the frame at the playhead as a picture. Saving one frame as a picture into the captures folder is now Ctrl+Shift+P.
+
+### Capture
+
+- **Scrolling capture in every direction:** a page that scrolls down, up, right or left can be captured, or any way, following you as you scroll down and then across a wide sheet. Choose it under "The page scrolls" in the scrolling options or on the capture bar. Down is still the default, and parts never on screen are left see-through.
+
 ## What's new in 0.1.65
 
 ### Fixed
