@@ -33,11 +33,13 @@ impl View {
     }
 
     /// The same view on a picture `w × h`: its left, top, width and height in pixels, kept on it.
+    /// A view that isn't a number (a damaged project) is the whole picture, not a panic.
     pub fn pixels(&self, w: u32, h: u32) -> (f32, f32, f32, f32) {
         let (fw, fh) = (w.max(1) as f32, h.max(1) as f32);
-        let vw = (self.w * fw).clamp(1.0, fw);
-        let vh = (self.h * fh).clamp(1.0, fh);
-        ((self.x * fw).clamp(0.0, fw - vw), (self.y * fh).clamp(0.0, fh - vh), vw, vh)
+        let or = |v: f32, whole: f32| if v.is_nan() { whole } else { v };
+        let vw = (or(self.w, 1.0) * fw).clamp(1.0, fw);
+        let vh = (or(self.h, 1.0) * fh).clamp(1.0, fh);
+        ((or(self.x, 0.0) * fw).clamp(0.0, fw - vw), (or(self.y, 0.0) * fh).clamp(0.0, fh - vh), vw, vh)
     }
 }
 
