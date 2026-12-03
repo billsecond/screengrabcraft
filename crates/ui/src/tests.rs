@@ -2092,7 +2092,7 @@ fn a_callout_just_drawn_can_be_made_bigger_and_typing_goes_on() {
     // The owner drew a callout and pulled its corner: it vanished (an empty text was removed).
     for tool in [Tool::Draw(Kind::Callout), Tool::Select] {
         let mut h = ready(editor(), Tool::Draw(Kind::Callout));
-        let (a, b) = (at(&h, 60.0, 60.0), at(&h, 200.0, 140.0));
+        let (a, b) = (at(&h, 40.0, 40.0), at(&h, 100.0, 80.0));
         drag(&mut h, a, b);
         let (id, before, typing) = the_callout(&h).expect("a callout drawn");
         assert!(typing, "typing into it at once");
@@ -2121,10 +2121,54 @@ fn a_callout_just_drawn_can_be_made_bigger_and_typing_goes_on() {
     }
 }
 
+/// The owner: "When I draw a callout, where I start the drawing part is where the arrow should
+/// go." Pressed on what it points at and dragged out: the tail's tip where the drag began, the box
+/// where it was let go, on that side, whichever way the drag went. A drag too short to tell is a
+/// click: the tail still at the press.
+#[test]
+fn a_callout_points_where_the_drag_began_and_its_box_is_where_it_ends() {
+    let tail_of = |h: &Harness<'_, Editor>| {
+        h.state().session.doc.objects.iter().find_map(|o| match &o.shape {
+            Shape::Callout { rect, tail, .. } => Some((*rect, *tail)),
+            _ => None,
+        })
+    };
+    for (from, to) in
+        [((120.0, 200.0), (300.0, 90.0)), ((300.0, 90.0), (110.0, 230.0)), ((200.0, 60.0), (200.0, 220.0)), ((330.0, 150.0), (240.0, 150.0))]
+    {
+        let mut h = ready(editor(), Tool::Draw(Kind::Callout));
+        let (a, b) = (at(&h, from.0, from.1), at(&h, to.0, to.1));
+        drag(&mut h, a, b);
+        let (rect, tail) = tail_of(&h).expect("a callout drawn");
+        assert!((tail.x - from.0).abs() < 2.0 && (tail.y - from.1).abs() < 2.0, "{from:?} -> {to:?}: the tail's tip at the start, not {tail:?}");
+        assert!(!rect.contains(tail), "{from:?} -> {to:?}: the box {rect:?} keeps clear of what it points at");
+        // The box is on the drag's side of the tail: its middle further along the drag than the end.
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let along = |p: screengrabcraft_model::Pt| (p.x - from.0) * dx + (p.y - from.1) * dy;
+        assert!(
+            along(rect.center()) > along(screengrabcraft_model::Pt::new(to.0, to.1)) - 1.0,
+            "{from:?} -> {to:?}: the box {rect:?} where the drag ended"
+        );
+        let near = |a: f32, lo: f32, hi: f32| a >= lo - 2.0 && a <= hi + 2.0;
+        assert!(near(to.0, rect.x, rect.right()) || near(to.1, rect.y, rect.bottom()), "{from:?} -> {to:?}: the box {rect:?} at the end");
+        assert!(h.state().editing.is_some(), "typing into it at once");
+        if from == (120.0, 200.0) {
+            crate::quick_tests::shot(&mut h, "callout-from-its-tail");
+        }
+    }
+    // A drag too short to tell where the box goes: placed as a click is, pointing at the press.
+    let mut h = ready(editor(), Tool::Draw(Kind::Callout));
+    let (a, b) = (at(&h, 150.0, 150.0), at(&h, 158.0, 153.0));
+    drag(&mut h, a, b);
+    let (rect, tail) = tail_of(&h).expect("a callout placed");
+    assert!((tail.x - 150.0).abs() < 2.0 && (tail.y - 150.0).abs() < 2.0, "the tail at the press, not {tail:?}");
+    assert!(rect.w > 100.0 && rect.h > 40.0, "a whole box: {rect:?}");
+}
+
 #[test]
 fn a_callout_left_without_text_stays_a_text_box_left_empty_goes() {
     let mut h = ready(editor(), Tool::Draw(Kind::Callout));
-    let (a, b) = (at(&h, 60.0, 60.0), at(&h, 200.0, 140.0));
+    let (a, b) = (at(&h, 40.0, 40.0), at(&h, 100.0, 80.0));
     drag(&mut h, a, b);
     let away = at(&h, 380.0, 280.0);
     h.state_mut().set_tool(Tool::Select);
@@ -2133,7 +2177,7 @@ fn a_callout_left_without_text_stays_a_text_box_left_empty_goes() {
     // An empty text box has nothing to show, and goes.
     h.state_mut().set_tool(Tool::Draw(Kind::Text));
     h.run_steps(1);
-    let (a, b) = (at(&h, 220.0, 160.0), at(&h, 360.0, 220.0));
+    let (a, b) = (at(&h, 260.0, 190.0), at(&h, 370.0, 250.0));
     drag(&mut h, a, b);
     assert!(h.state().session.doc.objects.iter().any(|o| o.shape.kind() == Kind::Text), "a text box drawn");
     h.state_mut().set_tool(Tool::Select);

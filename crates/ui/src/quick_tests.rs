@@ -243,7 +243,9 @@ fn a_quick_style_restyles_the_selected_callout_in_one_undo_step() {
 fn drawing_with_a_quick_style_draws_its_form_and_tail() {
     let mut h = ready(editor(), Tool::Draw(Kind::Callout));
     click(&mut h, "Green, tail down right");
-    let (a, b) = (at(&h, 60.0, 40.0), at(&h, 200.0, 100.0));
+    // Dragged: the tail points where the drag began (here down and right of the box), whatever
+    // way the quick style's tail goes; that way is for a click.
+    let (a, b) = (at(&h, 300.0, 220.0), at(&h, 180.0, 120.0));
     drag(&mut h, a, b);
     h.event(egui::Event::Text("Look".into()));
     h.run_steps(2);
@@ -252,7 +254,8 @@ fn drawing_with_a_quick_style_draws_its_form_and_tail() {
     let o = h.state().session.doc.objects.first().cloned();
     let Some(Shape::Callout { rect, tail, form, .. }) = o.as_ref().map(|o| o.shape.clone()) else { panic!("a callout: {o:?}") };
     assert_eq!(form, CalloutForm::Rounded);
-    assert!(tail.x > rect.center().x && tail.y > rect.bottom(), "the tail goes down and right: {tail:?} {rect:?}");
+    assert!(tail.distance(Pt::new(300.0, 220.0)) < 3.0, "the tail where the drag began: {tail:?}");
+    assert!(tail.x > rect.center().x && tail.y > rect.bottom(), "the box up and left of it: {tail:?} {rect:?}");
     assert_eq!(o.map(|o| o.style.fill), Some(Color::rgb(0x43, 0xA0, 0x47)));
     // An arrow callout, with a click this time: its point is where the click was.
     click(&mut h, "Red, arrow");
