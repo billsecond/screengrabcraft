@@ -283,7 +283,11 @@ the picture editor to the video editor. Its timeline has a row for each track:
   are zoomed; the camera, titles and captions stay where they are. **Zoom on the Clicks** (at the
   top of that section, or the Edit menu) makes a zoom for each run of clicks the recording kept:
   in a little before the first, out a while after the last, panning between ones close together.
-  They're ordinary zooms, to move, change or delete.
+  They're ordinary zooms, to move, change or delete. **Follow the Pointer** (beside it, or the Edit
+  menu) has the video follow the mouse like a camera: in on where the pointer settles or clicks,
+  drifting with it as it works, out to the whole screen when it goes far or fast or rests a while,
+  then in again on the next spot, every change eased and small wiggles left alone. How close and
+  how smooth are set beside the button; it lands on a layer of its own, made anew each time.
 - **Pictures in turn**: the Media bin's Put the Pictures in Turn places every picture there one
   after another from the playhead, a few seconds each (as many as asked), each as large as fits
   the video, fading from one to the next. Hide the screen's track for a video of just them, and

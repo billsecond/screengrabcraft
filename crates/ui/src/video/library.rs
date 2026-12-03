@@ -490,7 +490,8 @@ impl VideoView {
         }
     }
 
-    /// Zoom on the Clicks: zooms that follow the recording's clicks (greyed out without any).
+    /// Zoom on the Clicks and Follow the Pointer: zooms made by themselves (greyed out without
+    /// clicks, or a pointer, to go by).
     pub(super) fn zoom_on_clicks_button(&mut self, ed: &mut Editor, ui: &mut Ui, ctx: &egui::Context) {
         let t = Tokens::get(ctx);
         let clicks = self.session.has_clicks();
@@ -502,8 +503,43 @@ impl VideoView {
         {
             self.zoom_on_clicks(ed, ctx);
         }
+        ui.add_space(4.0);
+        let pointer = self.session.has_pointer();
+        if ui
+            .add_enabled(pointer, egui::Button::new("Follow the Pointer"))
+            .on_hover_text(
+                "The video follows the pointer as a camera would: in where it settles or clicks, along with it as the work moves on, out when it goes far or fast or rests; made again, it's replaced",
+            )
+            .on_disabled_hover_text("This recording kept no pointer")
+            .clicked()
+        {
+            self.follow_pointer(ed, ctx);
+        }
+        ui.add_enabled_ui(pointer, |ui| self.follow_options(ui));
+        ui.add_space(4.0);
         ui.label(RichText::new("Or drag a zoom onto the timeline.").size(12.0).color(t.muted));
         ui.add_space(6.0);
+    }
+
+    /// How close Follow the Pointer goes in, and how smoothly (used when it's next made).
+    fn follow_options(&mut self, ui: &mut Ui) {
+        let (lo, hi) = (*screengrabcraft_media::zoom::FOLLOW_ZOOMS.start(), *screengrabcraft_media::zoom::FOLLOW_ZOOMS.end());
+        let mut close = self.follow_close * 100.0;
+        super::named_slider(ui, "How close", &mut close, lo * 100.0..=hi * 100.0, "%")
+            .on_hover_text("How much larger it shows the screen when it's in");
+        self.follow_close = (close / 100.0).clamp(lo, hi);
+        let mut smooth = self.follow_smooth * 100.0;
+        super::named_slider(ui, "How smooth", &mut smooth, 0.0..=100.0, "%").on_hover_text("Brisk at 0%, slow and gentle at 100%");
+        self.follow_smooth = (smooth / 100.0).clamp(0.0, 1.0);
+    }
+
+    /// The video made to follow the pointer (what was made before replaced); the layer it's on is
+    /// shown.
+    pub(super) fn follow_pointer(&mut self, ed: &mut Editor, ctx: &egui::Context) {
+        match self.session.execute("video.followPointer", &json!({"zoom": self.follow_close, "smooth": self.follow_smooth})) {
+            Ok(_) => self.item = None,
+            Err(e) => ed.error(ctx, e.to_string()),
+        }
     }
 
     /// Zooms made on the clicks; the layer they're on is shown.
@@ -788,6 +824,21 @@ impl VideoView {
                     }
                     if matches!(item.what, What::Zoom) {
                         self.zoom_panel(ui, &item, place, &set);
+                        if item.follow {
+                            super::section(ui, "Follows the Pointer", &mut false);
+                            ui.label(
+                                RichText::new(
+                                    "Made by Follow the Pointer: its keyframes are the camera's way. Made again, every zoom it made is replaced.",
+                                )
+                                .size(12.0)
+                                .color(t.muted),
+                            );
+                            ui.add_space(4.0);
+                            self.follow_options(ui);
+                            if ui.button("Follow the Pointer Again").on_hover_text("Made anew, as close and as smoothly as these say").clicked() {
+                                self.follow_pointer(ed, &ctx);
+                            }
+                        }
                         super::section(ui, "Motion", &mut false);
                         self.motion_section(ed, ui, &ctx, layer, &item);
                         ui.add_space(16.0);
