@@ -65,10 +65,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// Workspace root (parent of the xtask crate).
+/// Workspace root (parent of the xtask crate): the checkout `cargo xtask` was run in, which
+/// cargo says as it runs it. Where it was built is only the fallback: checkouts sharing a target
+/// folder share one `xtask` program, so the folder built into it can be another checkout's (a
+/// version once went into another checkout's Cargo.toml, and its release was tagged without it).
 pub fn root() -> PathBuf {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    here.parent().map_or_else(|| here.to_path_buf(), Path::to_path_buf)
+    let here = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+    here.parent().map_or_else(|| here.clone(), Path::to_path_buf)
 }
 
 pub fn cargo() -> Command {
