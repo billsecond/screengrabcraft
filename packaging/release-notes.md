@@ -1,3 +1,13 @@
+## What's new in 0.1.68
+
+### Video
+
+- **Recordings zoom in on the pointer by themselves:** a new Video Production recording opens in the Video Editor already following the pointer: it zooms in smoothly where you work and back out when you move far or rest. Undo takes it away, and Follow the Pointer in the Library sets how close. Turn it off in Settings, Recording ("Zoom in on the pointer automatically").
+
+### Fixed
+
+- **Text in videos is even again:** played back or made smaller than it was recorded, and while a zoom eased in or out, text looked broken up, some strokes of a letter solid and others faint. Every stroke keeps its weight now, and zooms glide rather than step a pixel at a time.
+
 ## What's new in 0.1.67
 
 ### Fixed
