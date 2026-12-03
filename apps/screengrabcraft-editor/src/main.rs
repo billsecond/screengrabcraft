@@ -100,8 +100,12 @@ fn brought_back(args: &[String], minimized: bool, standby: bool) -> bool {
 /// Whether what's handed over (`args`) is a recording fresh from the capture service, which then
 /// follows the pointer by itself (when Settings, Recording says so). A recording the owner opens
 /// is left as it was.
+/// Record More's recording, added to a video, follows over its own stretch once it's added
+/// instead (see `VideoView::add_new_recordings`).
 fn follows_the_pointer(args: &[String]) -> bool {
-    args.iter().any(|a| a == launch::FROM_CAPTURE) && args.iter().any(|a| !a.starts_with("--") && a.to_ascii_lowercase().ends_with(".sgvideo"))
+    args.iter().any(|a| a == launch::FROM_CAPTURE)
+        && launch::add_to_of(args).is_none()
+        && args.iter().any(|a| !a.starts_with("--") && a.to_ascii_lowercase().ends_with(".sgvideo"))
 }
 
 /// Whether the window opens again what it last had open as it comes to the owner with `args`:
@@ -708,6 +712,8 @@ mod tests {
         assert!(!follows_the_pointer(&s(&["C:/v/Recording.sgvideo"])), "opened by the owner");
         assert!(!follows_the_pointer(&launch::capture_args(&s(&["shot.png"]))), "a picture");
         assert!(!follows_the_pointer(&launch::capture_args(&[])));
+        // Record More's, for a video being edited: it follows over its own stretch once it's added.
+        assert!(!follows_the_pointer(&launch::capture_args(&s(&[launch::ADD_TO, "C:/v/Week.sgvideo", "C:/v/Recording 2.sgvideo"]))));
     }
 
     #[test]

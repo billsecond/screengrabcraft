@@ -28,20 +28,29 @@ pub(crate) type ReadJob = Arc<Mutex<Option<Result<(Recording, Waves), String>>>>
 /// The most recordings added at once.
 const MOST_AT_ONCE: usize = 8;
 
-/// A recording being read to be added to the video.
-pub(crate) struct Reading {
+/// A recording to be added to the video, and how it came.
+#[derive(Clone, Debug)]
+pub(crate) struct Coming {
     /// Its file, and the path it's kept by (from the video's folder where it's in it).
     path: String,
     key: String,
     /// Dropped on the window: the picker offers the media bin too.
     dropped: bool,
+    /// Fresh from the capture service (Record More): it follows the pointer by itself once it's
+    /// added, as a new recording does (Settings, Recording).
+    fresh: bool,
+}
+
+/// A recording being read to be added to the video.
+pub(crate) struct Reading {
+    coming: Coming,
     job: ReadJob,
 }
 
 /// What the picker picks for.
 pub(crate) enum PickFor {
-    /// A recording being added: it as read, its waves, the path it's kept by, its file.
-    Add { key: String, path: String, rec: Arc<Recording>, waves: Waves, dropped: bool },
+    /// A recording being added: it as read, its waves, and how it came.
+    Add { coming: Coming, rec: Arc<Recording>, waves: Waves },
     /// The video's own recording, the first time it's opened.
     Own,
 }
@@ -124,6 +133,17 @@ impl VideoView {
     /// Recordings to add to the video as tracks of their own: each read, then its sources picked.
     /// `dropped`: dropped on the window (the media bin is offered too).
     pub fn add_recording_files(&mut self, ed: &mut Editor, ctx: &egui::Context, paths: &[String], dropped: bool) {
+        self.add_files(ed, ctx, paths, dropped, false);
+    }
+
+    /// Recordings fresh from the capture service (Record More's) to add to the video: as
+    /// [`VideoView::add_recording_files`], and each follows the pointer by itself once it's added
+    /// (when Settings, Recording says so), over its own stretch.
+    pub fn add_new_recordings(&mut self, ed: &mut Editor, ctx: &egui::Context, paths: &[String]) {
+        self.add_files(ed, ctx, paths, false, true);
+    }
+
+    fn add_files(&mut self, ed: &mut Editor, ctx: &egui::Context, paths: &[String], dropped: bool, fresh: bool) {
         for path in paths.iter().take(MOST_AT_ONCE) {
             let name = file_name(path);
             if !crate::editor::is_recording_path(path) {
@@ -134,28 +154,21 @@ impl VideoView {
                 ed.error(ctx, format!("{name} is this video's own recording"));
                 continue;
             }
-            if self.adding.iter().any(|r| &r.path == path) {
+            if self.adding.iter().any(|r| &r.coming.path == path) {
                 continue;
             }
             let key = screengrabcraft_media::sources::stored_path(self.path.as_deref(), path);
+            let coming = Coming { path: path.clone(), key, dropped, fresh };
             match ed.services.open_recording(path) {
-                Ok(source) => self.adding.push(Reading { path: path.clone(), key, dropped, job: read_job(source, ctx) }),
+                Ok(source) => self.adding.push(Reading { coming, job: read_job(source, ctx) }),
                 Err(e) => ed.error(ctx, format!("{name}: {e}")),
             }
         }
     }
 
     /// A recording read to be added: the window to pick its sources, or why it can't be.
-    pub(crate) fn recording_read(
-        &mut self,
-        ed: &mut Editor,
-        ctx: &egui::Context,
-        path: &str,
-        key: &str,
-        read: Result<(Recording, Waves), String>,
-        dropped: bool,
-    ) {
-        let name = screengrabcraft_media::sources::file_stem(path);
+    fn recording_read(&mut self, ed: &mut Editor, ctx: &egui::Context, coming: Coming, read: Result<(Recording, Waves), String>) {
+        let name = screengrabcraft_media::sources::file_stem(&coming.path);
         match read {
             Ok((rec, waves)) => {
                 let rows = rows_of(&rec);
@@ -163,8 +176,7 @@ impl VideoView {
                     ed.error(ctx, format!("{name} has nothing recorded to add"));
                     return;
                 }
-                let what = PickFor::Add { key: key.to_string(), path: path.to_string(), rec: Arc::new(rec), waves, dropped };
-                self.pickers.push(Picker { what, name, rows });
+                self.pickers.push(Picker { what: PickFor::Add { coming, rec: Arc::new(rec), waves }, name, rows });
             }
             Err(e) => ed.error(ctx, format!("{name}: {e}")),
         }
@@ -207,13 +219,13 @@ impl VideoView {
         let mut done = Vec::new();
         self.adding.retain(|r| match r.job.lock().ok().and_then(|mut d| d.take()) {
             Some(read) => {
-                done.push((r.path.clone(), r.key.clone(), r.dropped, read));
+                done.push((r.coming.clone(), read));
                 false
             }
             None => true,
         });
-        for (path, key, dropped, read) in done {
-            self.recording_read(ed, ctx, &path, &key, read, dropped);
+        for (coming, read) in done {
+            self.recording_read(ed, ctx, coming, read);
         }
         let mut arrived = Vec::new();
         self.sources_reading.retain(|(id, job)| match job.lock().ok().and_then(|mut d| d.take()) {
@@ -288,7 +300,7 @@ impl VideoView {
         let t = Tokens::get(ctx);
         let frame = widgets::window_frame(&ctx.global_style());
         let adding = matches!(p.what, PickFor::Add { .. });
-        let dropped = matches!(p.what, PickFor::Add { dropped: true, .. });
+        let dropped = matches!(&p.what, PickFor::Add { coming, .. } if coming.dropped);
         let title = if adding { "Add a Recording" } else { "Pick the Sources" };
         let mut answer = None;
         egui::Modal::new(egui::Id::new("pick-sources")).frame(frame).show(ctx, |ui| {
@@ -338,19 +350,41 @@ impl VideoView {
         }
     }
 
+    /// Follow the Pointer done by itself over what recording `source` (added from `at`) plays, as
+    /// for a new recording: only when its screen kept the pointer and nothing there is zoomed yet.
+    /// Why not, for the log.
+    fn follow_added(&mut self, source: u32, at: u64) {
+        let tl = &self.session.timeline;
+        let end = tl.tracks.iter().filter(|t| t.source == source).filter_map(|t| t.clips.last()).map(|c| c.end()).max().unwrap_or(at);
+        let zoomed = tl
+            .layers
+            .iter()
+            .flat_map(|l| &l.items)
+            .any(|it| matches!(it.what, screengrabcraft_media::layers::What::Zoom) && it.at < end && at < it.end());
+        let r = if end <= at || zoomed {
+            Err("it has zooms already, or nothing to follow".to_string())
+        } else {
+            let p = json!({"zoom": self.follow_close, "smooth": self.follow_smooth, "from": at, "to": end});
+            self.session.execute("video.followPointer", &p).map(|_| ()).map_err(|e| e.to_string())
+        };
+        match r {
+            Ok(()) => log::info!("the recording added follows the pointer by itself"),
+            Err(why) => log::info!("the recording added doesn't follow the pointer by itself: {why}"),
+        }
+    }
+
     /// The picker answered: `Default` with what's ticked, `Aside` into the media bin, `Cancel`
     /// (adding nothing; for the video's own, keeping all).
     fn picked(&mut self, ed: &mut Editor, ctx: &egui::Context, p: Picker, role: Role) {
         let on: Vec<u8> = p.rows.iter().filter(|r| r.on).map(|r| r.stream).collect();
         let off: Vec<u8> = p.rows.iter().filter(|r| !r.on).map(|r| r.stream).collect();
         match (p.what, role) {
-            (PickFor::Add { key, path, rec, waves, .. }, Role::Default) => {
-                self.session.offer_recording(&key, rec);
-                match self.session.execute("video.addRecording", &json!({"path": key, "off": off})) {
+            (PickFor::Add { coming, rec, waves }, Role::Default) => {
+                self.session.offer_recording(&coming.key, rec);
+                match self.session.execute("video.addRecording", &json!({"path": coming.key, "off": off})) {
                     Ok(v) => {
-                        if let Some(id) = v.get("source").and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
-                            self.source_waves.insert(id, waves);
-                        }
+                        let id = v.get("source").and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+                        self.source_waves.insert(id, waves);
                         self.selected = None;
                         self.fix_selection();
                         self.shown = None;
@@ -359,11 +393,16 @@ impl VideoView {
                         self.playhead = at.min(self.session.timeline.length());
                         self.pps = 0.0;
                         ed.toast(ctx, format!("{} added at {}", p.name, super::clock(at)));
+                        // Fresh from recording: it follows the pointer by itself over its own stretch,
+                        // as a new recording does (what was made elsewhere kept).
+                        if coming.fresh && ed.services.auto_follow() {
+                            self.follow_added(id, at);
+                        }
                     }
-                    Err(e) => ed.error(ctx, format!("{}: {e}", file_name(&path))),
+                    Err(e) => ed.error(ctx, format!("{}: {e}", file_name(&coming.path))),
                 }
             }
-            (PickFor::Add { path, .. }, Role::Aside) => self.import_paths(ed, ctx, &[path]),
+            (PickFor::Add { coming, .. }, Role::Aside) => self.import_paths(ed, ctx, &[coming.path]),
             (PickFor::Add { .. }, _) => {}
             (PickFor::Own, Role::Default) if !off.is_empty() => {
                 if let Err(e) = self.session.execute("video.showSources", &json!({"on": on})) {

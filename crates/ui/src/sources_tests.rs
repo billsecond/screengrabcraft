@@ -58,6 +58,18 @@ fn take() -> Vec<u8> {
     made_up(2, [240, 140, 20], -3000, &["Webcam"], &["Headset"])
 }
 
+/// A take of `secs` whose pointer rests at one spot and clicks now and then.
+fn pointed(secs: u64) -> Vec<u8> {
+    use screengrabcraft_media::pointer::{LEFT, SHOWING, Sample};
+    let streams = vec![StreamInfo { id: 0, kind: StreamKind::Screen, name: String::new(), width: 320, height: 180, channels: 0 }];
+    let mut w = RecordingWriter::new(Vec::new(), &Header { version: 1, created: String::new(), fps: 10, streams }).unwrap();
+    for t in 0..secs * 10 {
+        w.video_frame(0, t * 100_000, &Raster::filled(320, 180, Color::rgb(240, 140, 20)).unwrap()).unwrap();
+        w.pointer(&Sample { t: t * 100_000, x: 250.0, y: 40.0, flags: SHOWING | if t % 15 == 5 { LEFT } else { 0 }, shape: 0 }).unwrap();
+    }
+    w.finish(secs * 1_000_000).unwrap()
+}
+
 /// A host with files (recordings, read where they are) and the capture service's Record More.
 #[derive(Clone, Default)]
 struct Host {
@@ -65,6 +77,8 @@ struct Host {
     answer: Arc<Mutex<Option<DialogResult>>>,
     asked_to_add: Arc<Mutex<usize>>,
     record_more: Arc<Mutex<Vec<String>>>,
+    /// Settings, Recording: a new recording follows the pointer by itself.
+    auto_follow: bool,
 }
 
 impl Host {
@@ -102,6 +116,9 @@ impl crate::services::Services for Host {
     }
     fn can_record_more(&self) -> bool {
         true
+    }
+    fn auto_follow(&self) -> bool {
+        self.auto_follow
     }
     fn record_more(&self, into: &str) -> Result<(), String> {
         self.record_more.lock().unwrap().push(into.to_string());
@@ -323,6 +340,35 @@ fn record_more_asks_the_service_and_what_comes_back_is_added_to_the_video_that_a
     h.state_mut().add_recordings_to(&ctx, "C:/Captures/Gone.sgvideo", &[TAKE.to_string()]);
     until(&mut h, |ed| ed.video_path.as_deref() == Some(TAKE));
     assert_eq!(h.state().video_path.as_deref(), Some(TAKE));
+}
+
+#[test]
+fn record_mores_recording_follows_the_pointer_by_itself_over_its_own_stretch() {
+    use screengrabcraft_media::layers::What;
+    let more = "C:/Captures/Recording 2.sgvideo";
+    let mut host = Host::with(&[(VIDEO, production()), (more, pointed(6)), (TAKE, pointed(6))]);
+    host.auto_follow = true;
+    let mut h = harness(host.clone(), VIDEO);
+    let follows = |h: &Harness<'_, Editor>| -> Vec<u64> {
+        timeline(h).layers.iter().flat_map(|l| &l.items).filter(|i| i.follow && matches!(i.what, What::Zoom)).map(|i| i.at).collect()
+    };
+    // Added from the File menu (the owner's own pick): left as it was.
+    *host.answer.lock().unwrap() = Some(DialogResult::AddRecordings(vec![TAKE.to_string()]));
+    until(&mut h, picking);
+    h.get_by_label("Add").click();
+    h.run_steps(3);
+    assert!(follows(&h).is_empty(), "a recording the owner adds isn't followed by itself");
+    // Record More's, handed back: followed over its own stretch, after what's there.
+    let ctx = egui::Context::default();
+    h.state_mut().add_recordings_to(&ctx, VIDEO, &[more.to_string()]);
+    until(&mut h, picking);
+    h.get_by_label("Add").click();
+    h.run_steps(3);
+    let tl = timeline(&h);
+    assert_eq!(tl.length(), 16_000_000);
+    let at = follows(&h);
+    assert!(!at.is_empty() && at.iter().all(|a| (10_000_000..16_000_000).contains(a)), "{at:?}");
+    assert_eq!(h.state().video.as_ref().unwrap().session.undo_label(), Some("Follow the Pointer"), "one step to undo");
 }
 
 #[test]

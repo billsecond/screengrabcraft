@@ -890,7 +890,7 @@ impl Editor {
         // Recordings waiting to be added to it (Record More's, handed back while it wasn't open).
         if let Some((project, files)) = self.add_after_open.take() {
             if path.as_deref().is_some_and(|p| same_path(p, &project)) {
-                view.add_recording_files(self, ctx, &files, false);
+                view.add_new_recordings(self, ctx, &files);
             } else {
                 self.add_after_open = Some((project, files));
             }
@@ -943,7 +943,7 @@ impl Editor {
         let open = self.video.as_ref().and_then(|v| v.path.as_deref()).is_some_and(|p| same_path(p, project));
         if open {
             if let Some(mut v) = self.video.take() {
-                v.add_recording_files(self, ctx, &files, false);
+                v.add_new_recordings(self, ctx, &files);
                 self.video = Some(v);
             }
             return;
