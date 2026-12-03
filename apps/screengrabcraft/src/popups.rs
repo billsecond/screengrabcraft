@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use egui::{RichText, Ui, Vec2, ViewportBuilder, ViewportId, pos2, vec2};
 use screengrabcraft_desktop::launch;
-use screengrabcraft_model::IRect;
+use screengrabcraft_model::{IRect, ScrollDirection};
 use screengrabcraft_ui::fit::{self, Fit};
 use screengrabcraft_ui::theme::Tokens;
 use screengrabcraft_ui::widgets::{self, FooterButton};
@@ -171,6 +171,8 @@ struct RecordingView {
     lost: u32,
     /// A scrolling capture is scrolling by itself.
     by_itself: bool,
+    /// Which way a scrolling capture's page goes.
+    direction: ScrollDirection,
     /// A video being made after the recording: 1 to 1001 (its progress + 1), else 0.
     saving: u32,
     /// Stop was pressed and it's finishing.
@@ -221,6 +223,20 @@ fn grip(ui: &mut Ui, color: egui::Color32) {
     }
 }
 
+/// What a scrolling capture's control says: who scrolls which way, and how long the picture is
+/// (its longer side, any way). By itself a page that goes any way is scrolled down.
+fn scrolling_words(direction: ScrollDirection, by_itself: bool, px: u32) -> String {
+    let way = match direction {
+        ScrollDirection::Down => "down",
+        ScrollDirection::Up => "up",
+        ScrollDirection::Right => "right",
+        ScrollDirection::Left => "left",
+        ScrollDirection::Any if by_itself => "down",
+        ScrollDirection::Any => "any way",
+    };
+    if by_itself { format!("Scrolling {way} by itself — {px} px") } else { format!("Scroll the area {way} — {px} px") }
+}
+
 /// `words` and the shortcut that does the same, for a tip.
 fn with_key(words: &str, key: &Option<String>) -> String {
     match key {
@@ -265,11 +281,15 @@ fn recording_ui(ui: &mut Ui, kind: Kind, v: &RecordingView) -> Option<RecordingC
                 }
                 Kind::Scrolling if v.by_itself => {
                     ui.add(egui::Spinner::new().size(14.0).color(t.text));
-                    ui.label(RichText::new(format!("Scrolling by itself — {} px", v.progress)).color(t.text))
-                        .on_hover_text("It stops at the end of the page. Done keeps what it has.");
+                    let tip = if v.direction == ScrollDirection::Any {
+                        "At the end of the page you scroll on, any way. Done keeps what it has."
+                    } else {
+                        "It stops at the end of the page. Done keeps what it has."
+                    };
+                    ui.label(RichText::new(scrolling_words(v.direction, true, v.progress)).color(t.text)).on_hover_text(tip);
                 }
                 Kind::Scrolling => {
-                    let text = if v.lost > 2 { "Scroll more slowly…".to_string() } else { format!("Scroll the area — {} px", v.progress) };
+                    let text = if v.lost > 2 { "Scroll more slowly…".to_string() } else { scrolling_words(v.direction, false, v.progress) };
                     ui.label(RichText::new(text).color(if v.lost > 2 { t.danger } else { t.text }));
                 }
                 Kind::Video | Kind::Production if making => {
@@ -386,6 +406,7 @@ pub fn recording(svc: &mut Service, ctx: &egui::Context) {
         progress,
         lost,
         by_itself: rec.by_itself.load(std::sync::atomic::Ordering::SeqCst),
+        direction: rec.direction,
         saving: rec.saving.load(std::sync::atomic::Ordering::SeqCst),
         stopping: rec.stopping(),
         paused: rec.is_paused(),
@@ -1056,8 +1077,17 @@ mod tests {
     /// keeps the picture either way.
     #[test]
     fn the_scrolling_control_says_who_scrolls() {
-        for (by_itself, words) in [(true, "Scrolling by itself — 1840 px"), (false, "Scroll the area — 1840 px")] {
-            let view = RecordingView { progress: 1840, by_itself, border: true, ..RecordingView::default() };
+        use ScrollDirection::{Any, Down, Left, Right, Up};
+        for (direction, by_itself, words) in [
+            (Down, true, "Scrolling down by itself — 1840 px"),
+            (Down, false, "Scroll the area down — 1840 px"),
+            (Up, true, "Scrolling up by itself — 1840 px"),
+            (Right, true, "Scrolling right by itself — 1840 px"),
+            (Left, false, "Scroll the area left — 1840 px"),
+            (Any, true, "Scrolling down by itself — 1840 px"),
+            (Any, false, "Scroll the area any way — 1840 px"),
+        ] {
+            let view = RecordingView { progress: 1840, by_itself, direction, border: true, ..RecordingView::default() };
             let mut h = popup_harness(recording_size(Kind::Scrolling), Theme::Dark, move |ui| recording_ui(ui, Kind::Scrolling, &view));
             h.run_steps(2);
             let said = h.get_by_label(words).rect();
@@ -1066,7 +1096,8 @@ mod tests {
             if let Ok(dir) = std::env::var("SGC_SHOTS")
                 && let Ok(img) = h.render()
             {
-                let _ = img.save(format!("{dir}/scrolling-bar-{}.png", if by_itself { "by-itself" } else { "by-hand" }));
+                let who = if by_itself { "by-itself" } else { "by-hand" };
+                let _ = img.save(format!("{dir}/scrolling-bar-{}-{who}.png", direction.word()));
             }
             h.get_by_label("Done").click();
             h.run_steps(1);
@@ -1283,6 +1314,12 @@ mod tests {
             ("bar-video", Kind::Video, RecordingView { paused: false, ..full.clone() }),
             ("bar-gif", Kind::Gif, RecordingView { progress: 18_234, ..full.clone() }),
             ("bar-scrolling", Kind::Scrolling, RecordingView { progress: 184_000, by_itself: true, ..RecordingView::default() }),
+            ("bar-scrolling-any", Kind::Scrolling, RecordingView { progress: 65_535, direction: ScrollDirection::Any, ..RecordingView::default() }),
+            (
+                "bar-scrolling-right",
+                Kind::Scrolling,
+                RecordingView { progress: 65_535, by_itself: true, direction: ScrollDirection::Right, ..RecordingView::default() },
+            ),
             ("bar-stopping", Kind::Video, RecordingView { secs: 3_725, stopping: true, ..RecordingView::default() }),
             ("bar-making", Kind::Production, RecordingView { saving: 734, stopping: true, ..RecordingView::default() }),
         ] {

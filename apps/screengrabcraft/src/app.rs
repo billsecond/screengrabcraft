@@ -900,6 +900,10 @@ impl Service {
                 overlay.enter = enter_button(after);
                 overlay.magnifier = self.settings.magnifier;
                 overlay.crosshair = self.settings.crosshair;
+                // A scrolling capture's bar asks which way the page goes.
+                if mode == CaptureMode::Scrolling {
+                    overlay.scroll_direction = Some(self.settings.scroll_direction);
+                }
                 // A preset's shape: every area dragged out is held to it.
                 if let Some(PresetArea::Shape { w, h }) = self.preset.as_ref().map(|p| p.area) {
                     overlay.shape = Some((w, h));
@@ -943,6 +947,13 @@ impl Service {
         let Some(m) = run.monitors.get(monitor).cloned() else { return };
         match run.mode {
             CaptureMode::Gif | CaptureMode::Scrolling => {
+                // The way chosen on the bar is kept for the next time (and Restart).
+                if let Some(way) = run.overlay.scroll_direction
+                    && way != self.settings.scroll_direction
+                {
+                    self.settings.scroll_direction = way;
+                    store::save_settings(&self.settings);
+                }
                 let kind = if run.mode == CaptureMode::Gif { record::Kind::Gif } else { record::Kind::Scrolling };
                 self.begin_recording(Again::Area { kind, monitor: m.id, area, desktop });
             }
@@ -1117,7 +1128,7 @@ impl Service {
         let started = match &again {
             Again::Area { kind, monitor, area, desktop } => {
                 let s = &self.settings;
-                let scroll = record::ScrollPlan { by_itself: s.scroll_by_itself, longest: s.scrolling_longest };
+                let scroll = record::ScrollPlan { by_itself: s.scroll_by_itself, longest: s.scrolling_longest, direction: s.scroll_direction };
                 record::start(*kind, *monitor, *area, *desktop, s.gif_frame_rate, s.gif_max_secs, scroll, self.ctx.clone())
             }
             Again::Video { mode, screen, desktop } => self.start_video(*mode, screen.clone(), *desktop),

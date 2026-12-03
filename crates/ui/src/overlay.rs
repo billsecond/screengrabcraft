@@ -15,7 +15,7 @@
 //! is drawn round with the button held down, and what's outside it is see-through.
 
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Sense, Stroke, StrokeKind, TextureOptions, Ui, pos2, vec2};
-use screengrabcraft_model::{IRect, Raster, Rect};
+use screengrabcraft_model::{IRect, Raster, Rect, ScrollDirection};
 pub use screengrabcraft_render::area::AreaShape;
 use screengrabcraft_render::area::{MAX_BOXES, MAX_POINTS};
 
@@ -213,6 +213,8 @@ pub struct Overlay {
     pub crosshair: bool,
     /// The shape every area dragged out is held to (a preset's), else the keys held say.
     pub shape: Option<(u32, u32)>,
+    /// Which way the page of a scrolling capture goes, chosen on its bar; none: not asked.
+    pub scroll_direction: Option<ScrollDirection>,
     /// The shape the area being dragged out (or last dragged out) is held to, for its label.
     held: Option<(u32, u32)>,
     textures: Vec<Option<egui::TextureHandle>>,
@@ -292,6 +294,36 @@ fn bar_button(ui: &mut Ui, b: &BarButton, width: f32, font: &FontId) -> egui::Re
         p.text(pos2(x, rect.center().y - 9.0), Align2::LEFT_CENTER, b.label, font.clone(), ink);
         p.text(pos2(x, rect.center().y + 12.0), Align2::LEFT_CENTER, b.keys, FontId::proportional(12.0), ink.gamma_multiply(0.75));
     }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// The height of a choice of which way the page goes, on a scrolling capture's bar.
+const WAY_HEIGHT: f32 = 30.0;
+/// The words before the choices.
+const WAY_LABEL: &str = "The page scrolls";
+
+/// The width of each choice of which way the page goes: its words and room either side.
+fn way_widths(ui: &Ui, font: &FontId) -> Vec<f32> {
+    ScrollDirection::ALL
+        .iter()
+        .map(|d| (ui.painter().layout_no_wrap(d.label().to_string(), font.clone(), Color32::WHITE).size().x + 24.0).max(52.0))
+        .collect()
+}
+
+/// One choice of which way the page goes: picked, it's in the overlay's colour.
+fn way_button(ui: &mut Ui, d: ScrollDirection, picked: bool, width: f32, font: &FontId) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, WAY_HEIGHT), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, picked, d.label()));
+    let hot = resp.hovered();
+    let (fill, ink) = if picked {
+        (ACCENT, Color32::from_rgb(0x06, 0x24, 0x24))
+    } else {
+        (if hot { Color32::from_rgb(0x2C, 0x30, 0x3A) } else { Color32::TRANSPARENT }, Color32::from_rgb(0xD5, 0xD9, 0xE0))
+    };
+    let edge = if picked { fill } else { Color32::from_rgb(0x4A, 0x52, 0x60) };
+    let p = ui.painter();
+    p.rect(rect, CONTROL_RADIUS, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+    p.text(rect.center(), Align2::CENTER_CENTER, d.label(), font.clone(), ink);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -408,6 +440,7 @@ impl Overlay {
             magnifier: true,
             crosshair: true,
             shape: None,
+            scroll_direction: None,
             held: None,
             textures: (0..n).map(|_| None).collect(),
             sel: None,
@@ -920,9 +953,15 @@ impl Overlay {
                 (BAR_TEXT + words + 18.0).max(112.0)
             })
             .collect();
+        // A scrolling capture asks which way the page goes, in a row above its buttons.
+        let way = if self.purpose == Purpose::Scrolling { self.scroll_direction } else { None };
+        let way_font = strong_font(ui.ctx(), 14.0);
+        let way_label = ui.painter().layout_no_wrap(WAY_LABEL.to_string(), FontId::proportional(14.0), Color32::WHITE).size().x;
+        let way_widths = way_widths(ui, &way_font);
+        let way_row = way.map_or(0.0, |_| way_label + 6.0 + way_widths.iter().sum::<f32>() + GAP * way_widths.len() as f32);
         let pad = f32::from(PAD);
-        let w = widths.iter().sum::<f32>() + GAP * buttons.len().saturating_sub(1) as f32 + pad * 2.0;
-        let h = BAR_BUTTON + pad * 2.0;
+        let w = (widths.iter().sum::<f32>() + GAP * buttons.len().saturating_sub(1) as f32).max(way_row) + pad * 2.0;
+        let h = BAR_BUTTON + pad * 2.0 + way.map_or(0.0, |_| WAY_HEIGHT + GAP);
         // Centred under the area; above it, or inside it, where there's no room.
         let mut at = pos2(sel.center().x - w / 2.0, sel.max.y + OFFSET);
         if at.y + h > screen.max.y - 4.0 {
@@ -935,6 +974,7 @@ impl Overlay {
         at.x = at.x.min(screen.max.x - w - 4.0).max(screen.min.x + 4.0);
         at.y = at.y.min(screen.max.y - h - 4.0).max(screen.min.y + 4.0);
         let mut picked: Option<Option<Action>> = None;
+        let mut way_picked = None;
         egui::Area::new(egui::Id::new(("overlay-bar", mi))).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
             egui::Frame::NONE
                 .fill(Color32::from_rgb(0x14, 0x16, 0x1C))
@@ -943,6 +983,20 @@ impl Overlay {
                 .inner_margin(egui::Margin::same(PAD))
                 .shadow(egui::Shadow { offset: [0, 6], blur: 24, spread: 2, color: Color32::from_black_alpha(170) })
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = GAP;
+                    if let Some(now) = way {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = GAP;
+                            let (r, _) = ui.allocate_exact_size(vec2(way_label + 6.0, WAY_HEIGHT), Sense::hover());
+                            let ink = Color32::from_rgb(0xD5, 0xD9, 0xE0);
+                            ui.painter().text(pos2(r.min.x, r.center().y), Align2::LEFT_CENTER, WAY_LABEL, FontId::proportional(14.0), ink);
+                            for (d, width) in ScrollDirection::ALL.into_iter().zip(&way_widths) {
+                                if way_button(ui, d, d == now, *width, &way_font).clicked() {
+                                    way_picked = Some(d);
+                                }
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
                         for (b, width) in buttons.iter().zip(&widths) {
@@ -953,6 +1007,9 @@ impl Overlay {
                     });
                 });
         });
+        if way_picked.is_some() {
+            self.scroll_direction = way_picked;
+        }
         match picked {
             Some(Some(a)) => self.choose(a),
             Some(None) => self.outcome = Outcome::Cancelled,

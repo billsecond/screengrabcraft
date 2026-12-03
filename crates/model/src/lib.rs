@@ -30,7 +30,7 @@ pub use quick::QuickStyle;
 pub use raster::{MAX_PIXELS, MAX_SIDE, Raster, RasterError};
 pub use settings::{
     AfterCapture, CaptureMode, CapturePreset, EditorSettings, FillTool, Hotkey, Hotkeys, ImageFormat, MonitorChoice, PresetArea, RecordArea,
-    RecorderOptions, Settings, Stamp, Theme,
+    RecorderOptions, ScrollDirection, Settings, Stamp, Theme,
 };
 pub use text::{TextLine, TextWord};
 pub use timed::{TimedArea, TimedCaptures};
