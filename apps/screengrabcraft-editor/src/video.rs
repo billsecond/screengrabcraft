@@ -18,7 +18,7 @@ use screengrabcraft_media::recording::{FileSource, Recording, ScreenDecoder, Str
 use screengrabcraft_media::timeline::Timeline;
 use screengrabcraft_media::{captions, compose, media_store};
 use screengrabcraft_model::{Color, Raster};
-use screengrabcraft_ui::services::{SoundOut, VideoExport, VideoFormat, VideoJob};
+use screengrabcraft_ui::services::{PictureVideoJob, SoundOut, VideoExport, VideoFormat, VideoJob};
 
 /// `path`, or `name (2).ext` and on beside it if that is taken.
 pub(crate) fn free(path: &Path) -> PathBuf {
@@ -38,11 +38,11 @@ pub(crate) fn free(path: &Path) -> PathBuf {
 
 /// What this computer can make, the one every player opens first.
 pub fn formats() -> Vec<VideoFormat> {
-    let mut f = Vec::with_capacity(5);
+    let mut f = Vec::with_capacity(7);
     if Codec::H264.available() {
         f.push(VideoFormat::Mp4);
     }
-    f.extend([VideoFormat::Mp4Av1, VideoFormat::Gif, VideoFormat::Mov]);
+    f.extend([VideoFormat::Mp4Av1, VideoFormat::Gif, VideoFormat::Apng, VideoFormat::Mov]);
     // Just the sound: M4A where Windows' own encoder makes it, WAV everywhere.
     if export::m4a_available() {
         f.push(VideoFormat::M4a);
@@ -66,6 +66,7 @@ pub fn export(job: VideoJob, wake: egui::Context) -> Result<VideoExport, String>
             let burned = captions.clone().filter(|_| job.burn).map(Arc::new);
             let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.format {
                 VideoFormat::Gif => export::export_gif(job.recording, &job.timeline, burned, job.media.clone(), &out, settings, &progress, &cancel),
+                VideoFormat::Apng => export::export_apng(job.recording, &job.timeline, burned, job.media.clone(), &out, settings, &progress, &cancel),
                 VideoFormat::Mov => export::export_mov(job.recording, &job.timeline, burned, job.media.clone(), &out, settings, &progress, &cancel),
                 VideoFormat::Mp4 | VideoFormat::Mp4Av1 => {
                     export::export_with(job.recording, &job.timeline, burned, job.media.clone(), &out, settings, &progress, &cancel)
@@ -83,6 +84,47 @@ pub fn export(job: VideoJob, wake: egui::Context) -> Result<VideoExport, String>
                             log::warn!("the video's subtitles could not be written beside it ({}): {e}", side.display());
                         }
                     }
+                    Ok(out.to_string_lossy().to_string())
+                }
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("something went wrong while making the video".to_string()),
+            };
+            *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+            wake.request_repaint();
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(x)
+}
+
+/// What a picture can be made into as a video here: the MP4 every player opens where it can be
+/// made (else the AV1 one), an animated GIF, an animated PNG.
+pub fn picture_formats() -> Vec<VideoFormat> {
+    let mp4 = if Codec::H264.available() { VideoFormat::Mp4 } else { VideoFormat::Mp4Av1 };
+    vec![mp4, VideoFormat::Gif, VideoFormat::Apng]
+}
+
+/// Starts making a short video of a picture; the answer comes back through the job's `done`.
+pub fn export_picture(job: PictureVideoJob, wake: egui::Context) -> Result<VideoExport, String> {
+    let made = match job.format {
+        VideoFormat::Mp4 => export::StillAs::Mp4(Codec::H264),
+        VideoFormat::Mp4Av1 => export::StillAs::Mp4(Codec::Av1),
+        VideoFormat::Gif => export::StillAs::Gif,
+        VideoFormat::Apng => export::StillAs::Apng,
+        other => return Err(format!("a picture isn't made into {}", other.label())),
+    };
+    let x = VideoExport::default();
+    // Picked in the save dialog: a file there was agreed to be replaced.
+    let out = PathBuf::from(&job.out);
+    let (progress, cancel, done) = (x.progress.clone(), x.cancel.clone(), x.done.clone());
+    std::thread::Builder::new()
+        .name("export-picture".into())
+        .spawn(move || {
+            let length_us = u64::from(job.length_ms).saturating_mul(1000);
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                export::export_picture(&job.picture, made, length_us, &out, &progress, &cancel)
+            })) {
+                Ok(Ok(e)) => {
+                    log::info!("made a video of a picture ({:?}): {} × {}, {} frames, {} bytes", job.format, e.width, e.height, e.frames, e.bytes);
                     Ok(out.to_string_lossy().to_string())
                 }
                 Ok(Err(e)) => Err(e.to_string()),

@@ -847,6 +847,8 @@ impl VideoView {
         if ed.services.has_paths() {
             ed.saving = None;
             ed.saving_project = false;
+            ed.saving_video = false;
+            ed.saving_video_as = false;
             ed.saving_transcript = Some(format);
             ed.services.request_save(&name, &format.filters());
         } else if let Err(e) = ed.services.download(&name, format.write(&self.named_lines()).as_bytes()) {
@@ -1419,6 +1421,9 @@ impl VideoView {
             self.open_export(ed, ctx);
         }
         if pressed(KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
+            self.save_as(ed, ctx);
+        }
+        if pressed(KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)) {
             self.save_frame(ed, ctx);
         }
         if pressed(cmd(Key::Plus)) || pressed(cmd(Key::Equals)) {
@@ -1530,6 +1535,14 @@ impl VideoView {
                         ui.close();
                     }
                     ui.separator();
+                    if ui
+                        .add_enabled(self.export.is_none(), egui::Button::new("Save As…").shortcut_text("Ctrl+Shift+S"))
+                        .on_hover_text("A video (made as the last one was) or the frame at the playhead as a picture: pick the type in the dialog")
+                        .clicked()
+                    {
+                        self.save_as(ed, &ctx);
+                        ui.close();
+                    }
                     if ui.add_enabled(self.export.is_none(), egui::Button::new("Export Video…").shortcut_text("Ctrl+E")).clicked() {
                         self.open_export(ed, &ctx);
                         ui.close();
@@ -1553,7 +1566,7 @@ impl VideoView {
                         ui.close();
                     }
                     if ui
-                        .add(egui::Button::new("Save the Frame as a Picture").shortcut_text("Ctrl+Shift+S"))
+                        .add(egui::Button::new("Save the Frame as a Picture").shortcut_text("Ctrl+Shift+P"))
                         .on_hover_text("The picture at the playhead, in the captures folder; it opens in the Image Editor")
                         .clicked()
                     {
@@ -1844,6 +1857,10 @@ impl VideoView {
                     }
                     if button(ui, Icon::Open, "Open", "Open (Ctrl+O)", "Open (Ctrl+O)", false, true, false).clicked() {
                         ed.services.request_open();
+                    }
+                    let tip = "Save As: a video, or the frame at the playhead as a picture (Ctrl+Shift+S)";
+                    if button(ui, Icon::SaveAs, "Save As", "Save As (Ctrl+Shift+S)", tip, false, self.export.is_none(), false).clicked() {
+                        self.save_as(ed, &ctx);
                     }
                     divider(ui);
                     let undo_tip = format!("Undo {} (Ctrl+Z)", self.session.undo_label().unwrap_or(""));

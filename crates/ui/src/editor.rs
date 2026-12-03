@@ -321,6 +321,12 @@ pub struct Editor {
     pub(crate) saving_transcript: Option<crate::video::TranscriptFormat>,
     /// Export Video's Change… save dialog is open.
     pub(crate) saving_video: bool,
+    /// The Video Editor's Save As dialog is open (a video, or the frame as a picture).
+    pub(crate) saving_video_as: bool,
+    /// Save as a Video: the picture made into a short video of it.
+    pub(crate) still: Option<crate::save_as::StillStep>,
+    /// How long the last picture's video was (seconds): the next one's to begin with.
+    pub(crate) still_seconds: u32,
     /// The stamp library's search.
     pub(crate) stamp_query: String,
     /// A theme of your own being made under the Quick Styles heading.
@@ -484,6 +490,9 @@ impl Editor {
             saving_transcript: None,
             transcripts: Default::default(),
             saving_video: false,
+            saving_video_as: false,
+            still: None,
+            still_seconds: crate::save_as::DEFAULT_STILL_SECONDS,
             stamp_query: String::new(),
             own_stamp: None,
             theme_draft: None,
@@ -1274,15 +1283,18 @@ impl Editor {
         }
     }
 
-    /// Save As…: asks where (in a browser, downloads the project).
+    /// Save As…: asks where, and as what: the project, a picture, or a short video of the picture
+    /// (see [`crate::save_as`]). In a browser, downloads the project.
     pub fn save_as(&mut self) {
         self.saving = None;
         self.saving_transcript = None;
         self.saving_video = false;
+        self.saving_video_as = false;
         let name = format!("{}.{PROJECT_EXT}", self.name);
         if self.services.has_paths() {
             self.saving_project = true;
-            self.services.request_save(&name, &[("ScreenGrabCraft project", &[PROJECT_EXT])]);
+            let kinds = crate::save_as::image_kinds(&self.services.picture_video_formats());
+            self.services.request_save(&name, &crate::save_as::filters(&kinds));
         } else if let Ok(bytes) = project::save_full(&self.session.doc, self.original.as_ref(), Some(&self.session.history())) {
             let _ = self.services.download(&name, &bytes);
             self.session.dirty = false;
@@ -1294,18 +1306,10 @@ impl Editor {
         self.saving_project = false;
         self.saving_transcript = None;
         self.saving_video = false;
+        self.saving_video_as = false;
         let name = format!("{}.{}", self.name, format.extension());
         if self.services.has_paths() {
-            let exts: &'static [&'static str] = match format {
-                ImageFormat::Png => &["png"],
-                ImageFormat::Jpeg => &["jpg", "jpeg"],
-                ImageFormat::Webp => &["webp"],
-                ImageFormat::Bmp => &["bmp"],
-                ImageFormat::Gif => &["gif"],
-                ImageFormat::Pdf => &["pdf"],
-                ImageFormat::Tiff => &["tif", "tiff"],
-            };
-            self.services.request_save(&name, &[(format.label(), exts)]);
+            self.services.request_save(&name, &[(format.label(), crate::save_as::picture_extensions(format))]);
         } else if let Some(pic) = self.flattened()
             && let Ok(bytes) = screengrabcraft_render::encode(&pic, format, 92)
         {
@@ -1427,14 +1431,26 @@ impl Editor {
                     if let Some(v) = self.video.as_mut() {
                         v.export_saved_to(&path);
                     }
+                } else if std::mem::take(&mut self.saving_video_as) {
+                    // The Video Editor's Save As: a video, or the frame as a picture.
+                    if let Some(mut v) = self.video.take() {
+                        v.save_as_to(self, ctx, &path);
+                        self.video = Some(v);
+                    }
                 } else if let Some(format) = self.saving_transcript.take() {
                     self.write_transcript(ctx, &path, format);
                 } else if self.saving_project && !path.to_ascii_lowercase().ends_with(&format!(".{PROJECT_EXT}")) {
-                    // Saved under a picture's name: that is an export.
+                    // Saved under a picture's name: that is an export; under a video's, a video
+                    // of the picture (Save as a Video says how long).
                     let f = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).and_then(ImageFormat::from_extension);
-                    match f {
-                        Some(f) => self.write_export(ctx, &path, f),
-                        None => self.write_project(ctx, &format!("{path}.{PROJECT_EXT}")),
+                    let video = match crate::save_as::kind_of(&path, &crate::save_as::image_kinds(&self.services.picture_video_formats())) {
+                        Some(crate::save_as::SaveKind::Video(v)) => Some(v),
+                        _ => None,
+                    };
+                    match (f, video) {
+                        (Some(f), _) => self.write_export(ctx, &path, f),
+                        (None, Some(v)) => crate::save_as::choose_still(self, &path, v),
+                        (None, None) => self.write_project(ctx, &format!("{path}.{PROJECT_EXT}")),
                     }
                 } else if self.saving_project {
                     self.write_project(ctx, &path);
@@ -1453,6 +1469,7 @@ impl Editor {
                 self.saving_project = false;
                 self.saving_transcript = None;
                 self.saving_video = false;
+                self.saving_video_as = false;
             }
         }
     }
@@ -1582,6 +1599,7 @@ impl Editor {
         crate::details::show(self, &ctx);
         crate::simplify::show(self, &ctx);
         crate::edit_text::show(self, &ctx);
+        crate::save_as::show(self, &ctx);
         self.confirm(&ctx);
         self.save_problem_modal(&ctx);
         self.paint_toast(&ctx);
@@ -1590,6 +1608,7 @@ impl Editor {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some()
             || self.compose.is_some()
+            || self.still.is_some()
             || self.save_problem.is_some()
             || (self.pending.is_some() && !self.autosaves())
             || self.background.busy()
@@ -1844,7 +1863,11 @@ impl Editor {
                         self.save(&ctx);
                         ui.close();
                     }
-                    if ui.add(egui::Button::new("Save As…").shortcut_text("Ctrl+Shift+S")).clicked() {
+                    if ui
+                        .add(egui::Button::new("Save As…").shortcut_text("Ctrl+Shift+S"))
+                        .on_hover_text("The project, a picture, or a short video of the picture: pick the type in the dialog")
+                        .clicked()
+                    {
                         self.save_as();
                         ui.close();
                     }
@@ -2363,6 +2386,10 @@ impl Editor {
                         if named_button(ui, &sides, side, Icon::Save, "Save (Ctrl+S)", false, true).clicked() {
                             self.save(&ctx);
                         }
+                        let tip = "Save As: the project, a picture, or a short video of it (Ctrl+Shift+S)";
+                        if named_button(ui, &sides, side, Icon::SaveAs, tip, false, true).clicked() {
+                            self.save_as();
+                        }
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
@@ -2740,6 +2767,7 @@ fn named_button(
         Icon::Capture => "Capture",
         Icon::Open => "Open",
         Icon::Save => "Save",
+        Icon::SaveAs => "Save As",
         Icon::Undo => "Undo",
         Icon::Redo => "Redo",
         Icon::Delete => "Delete",

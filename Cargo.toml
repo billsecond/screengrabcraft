@@ -36,6 +36,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # TIFF written LZW-compressed with the horizontal predictor (MIT; the image crate reads it).
 tiff = { version = "0.11", default-features = false, features = ["lzw"] }
 gif = "0.14"
+# Animated PNGs written a frame at a time (the image crate reads PNGs with it too).
+png = "0.18"
 # Drawing the annotations onto the picture (paths, strokes, gradients, anti-aliasing): a
 # port of a subset of Skia, Rust only, the browser build included.
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }

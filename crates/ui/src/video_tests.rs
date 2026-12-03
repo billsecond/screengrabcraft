@@ -336,6 +336,11 @@ struct CaptionHost {
     written: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     /// Files shown in their folder (`folder:`) or opened (`open:`).
     shown: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The file types each save dialog offered, the files written as they are, and whether
+    /// writing fails (a full disk).
+    types: std::sync::Arc<std::sync::Mutex<Vec<Vec<crate::services::Filter>>>>,
+    files: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>,
+    full: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What a video job asked for.
@@ -354,7 +359,7 @@ struct Job {
 impl crate::services::Services for CaptionHost {
     fn video_formats(&self) -> Vec<crate::services::VideoFormat> {
         use crate::services::VideoFormat;
-        vec![VideoFormat::Mp4, VideoFormat::Mp4Av1, VideoFormat::Gif, VideoFormat::Wav]
+        vec![VideoFormat::Mp4, VideoFormat::Mp4Av1, VideoFormat::Gif, VideoFormat::Apng, VideoFormat::Wav]
     }
     fn open_folder(&self, path: Option<&str>) {
         self.shown.lock().unwrap().push(format!("folder:{}", path.unwrap_or("")));
@@ -362,14 +367,19 @@ impl crate::services::Services for CaptionHost {
     fn open_with_system(&self, path: &str) {
         self.shown.lock().unwrap().push(format!("open:{path}"));
     }
-    fn request_save(&self, suggested_name: &str, _filters: &[crate::services::Filter]) {
+    fn request_save(&self, suggested_name: &str, filters: &[crate::services::Filter]) {
         self.offered.lock().unwrap().push(suggested_name.to_string());
+        self.types.lock().unwrap().push(filters.to_vec());
     }
     fn poll_dialog(&self) -> Option<crate::services::DialogResult> {
         self.answer.lock().unwrap().take()
     }
     fn write_file(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the disk is full".to_string());
+        }
         self.written.lock().unwrap().push((path.to_string(), String::from_utf8_lossy(bytes).to_string()));
+        self.files.lock().unwrap().push((path.to_string(), bytes.to_vec()));
         Ok(())
     }
     fn append_file(&self, _path: &str, _bytes: &[u8]) -> Result<(), String> {
@@ -694,6 +704,197 @@ fn a_gif_has_no_subtitles_and_cancelling_says_so() {
     assert!(h.state().video.as_ref().unwrap().export.is_none());
 }
 
+/// The Video Editor's Save As button, as screen readers (and tests) know it.
+const SAVE_AS: &str = "Save As (Ctrl+Shift+S)";
+
+#[test]
+fn save_as_is_one_dialog_of_videos_and_pictures_and_a_picture_type_saves_the_frame() {
+    use crate::services::DialogResult;
+    let mut bytes = meeting();
+    bytes.extend(screengrabcraft_media::recording::captions_bytes(&captions()).unwrap());
+    let host = CaptionHost::default();
+    let mut h = caption_harness(bytes, host.clone());
+    if let Some(v) = h.state_mut().video.as_mut() {
+        v.playhead = 2_000_000;
+    }
+    h.run_steps(1);
+    h.get_by_label(SAVE_AS).click();
+    h.run_steps(2);
+    assert_eq!(host.offered.lock().unwrap().as_slice(), ["Production.mp4"], "named as a video to begin with");
+    let types = host.types.lock().unwrap().last().cloned().unwrap();
+    let names: Vec<&str> = types.iter().map(|f| f.0).collect();
+    assert_eq!(
+        names,
+        [
+            "MP4 video",
+            "Animated GIF",
+            "Animated PNG",
+            "WAV sound",
+            "PNG picture",
+            "JPEG picture",
+            "WebP picture (lossless)",
+            "BMP picture",
+            "TIFF picture"
+        ]
+    );
+    assert!(types.iter().any(|f| f.1 == ["apng"]), "an animated PNG is .apng: .png is the picture");
+    // A picture's name: the frame at the playhead, there, at the recording's own size.
+    *host.answer.lock().unwrap() = Some(DialogResult::SaveTo("D:/Shots/Frame.png".into()));
+    h.run_steps(2);
+    let (path, png) = host.files.lock().unwrap().last().cloned().expect("the frame was written");
+    assert_eq!(path, "D:/Shots/Frame.png");
+    let pic = screengrabcraft_render::decode(&png).unwrap();
+    assert_eq!((pic.width(), pic.height()), (320, 180));
+    assert!(host.jobs.lock().unwrap().is_empty(), "no video made");
+    assert!(h.state().toast_text().is_some_and(|t| t.contains("Frame.png")), "{:?}", h.state().toast_text());
+    // A JPEG, by Ctrl+Shift+S.
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+    h.run_steps(2);
+    *host.answer.lock().unwrap() = Some(DialogResult::SaveTo("D:/Shots/Frame.jpg".into()));
+    h.run_steps(2);
+    let (path, jpg) = host.files.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(path, "D:/Shots/Frame.jpg");
+    assert!(jpg.starts_with(&[0xFF, 0xD8]));
+    // Cancelled: nothing.
+    let written = host.files.lock().unwrap().len();
+    h.get_by_label(SAVE_AS).click();
+    h.run_steps(2);
+    *host.answer.lock().unwrap() = Some(DialogResult::Cancelled);
+    h.run_steps(2);
+    assert_eq!(host.files.lock().unwrap().len(), written);
+    assert!(!h.state().saving_video_as);
+}
+
+#[test]
+fn save_as_a_video_type_makes_it_as_the_last_export_was_made() {
+    use crate::services::{DialogResult, VideoFormat};
+    use crate::video::ExportStep;
+    let mut bytes = meeting();
+    bytes.extend(screengrabcraft_media::recording::captions_bytes(&captions()).unwrap());
+    let host = CaptionHost::default();
+    let mut h = caption_harness(bytes, host.clone());
+    // Exported once with its captions left out.
+    h.get_by_label("Export Video").click();
+    h.run_steps(2);
+    h.get_by_label("Don't include them").click();
+    h.run_steps(1);
+    h.get_by_label("Export").click();
+    h.run_steps(2);
+    let making = host.making.lock().unwrap().clone().unwrap();
+    *making.done.lock().unwrap() = Some(Ok("C:/Captures/Production.mp4".into()));
+    h.run_steps(2);
+    h.get_by_label("Close").click();
+    h.run_steps(2);
+    // Save As an animated PNG: made at once (no window to choose in), the captions left out as
+    // last time, the whole video, the name as chosen.
+    h.get_by_label(SAVE_AS).click();
+    h.run_steps(2);
+    *host.answer.lock().unwrap() = Some(DialogResult::SaveTo("D:/Videos/Clip.apng".into()));
+    h.run_steps(2);
+    let job = host.jobs.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        job,
+        Job {
+            out: "D:/Videos/Clip.apng".into(),
+            replace: true,
+            format: VideoFormat::Apng,
+            captions: None,
+            burn: false,
+            subtitles: false,
+            length: 4_000_000
+        }
+    );
+    // Its windows are Export Video's: being made, then made.
+    assert!(matches!(h.state().video.as_ref().unwrap().export, Some(ExportStep::Making { .. })));
+    let making = host.making.lock().unwrap().clone().unwrap();
+    *making.done.lock().unwrap() = Some(Ok("D:/Videos/Clip.apng".into()));
+    h.run_steps(2);
+    assert!(matches!(h.state().video.as_ref().unwrap().export, Some(ExportStep::Made { .. })));
+    for label in ["Open Animated PNG", "Show in Folder"] {
+        assert!(h.query_all_by_label(label).next().is_some(), "{label}");
+    }
+    h.get_by_label("Close").click();
+    h.run_steps(2);
+    // Next time the kind last made comes first; a name with no extension is made as that.
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+    h.run_steps(2);
+    assert_eq!(host.offered.lock().unwrap().last().map(String::as_str), Some("Production.apng"));
+    assert_eq!(host.types.lock().unwrap().last().unwrap().first().map(|f| f.0), Some("Animated PNG"));
+    *host.answer.lock().unwrap() = Some(DialogResult::SaveTo("D:/Videos/Again".into()));
+    h.run_steps(2);
+    let job = host.jobs.lock().unwrap().pop().unwrap();
+    assert_eq!((job.out.as_str(), job.format), ("D:/Videos/Again.apng", VideoFormat::Apng));
+    let making = host.making.lock().unwrap().clone().unwrap();
+    *making.done.lock().unwrap() = Some(Err("the disk is full".into()));
+    h.run_steps(2);
+    assert!(h.state().toast_text().is_some_and(|t| t.contains("the disk is full")), "{:?}", h.state().toast_text());
+    assert!(h.state().video.as_ref().unwrap().export.is_none());
+    // An MP4 and just the sound, by their names.
+    for (name, format) in [("D:/Videos/Clip.mp4", VideoFormat::Mp4), ("D:/Videos/Clip.wav", VideoFormat::Wav)] {
+        h.get_by_label(SAVE_AS).click();
+        h.run_steps(2);
+        *host.answer.lock().unwrap() = Some(DialogResult::SaveTo(name.into()));
+        h.run_steps(2);
+        let job = host.jobs.lock().unwrap().pop().unwrap();
+        assert_eq!((job.out.as_str(), job.format, job.length), (name, format, 4_000_000));
+        let making = host.making.lock().unwrap().clone().unwrap();
+        *making.done.lock().unwrap() = Some(Ok(name.into()));
+        h.run_steps(2);
+        h.get_by_label("Close").click();
+        h.run_steps(2);
+    }
+}
+
+#[test]
+fn save_as_that_cannot_be_written_says_why_and_never_panics() {
+    use crate::services::DialogResult;
+    let host = CaptionHost::default();
+    let mut h = caption_harness(meeting(), host.clone());
+    host.full.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.get_by_label(SAVE_AS).click();
+    h.run_steps(2);
+    *host.answer.lock().unwrap() = Some(DialogResult::SaveTo("Z:/nowhere/Frame.webp".into()));
+    h.run_steps(2);
+    assert!(
+        h.state().toast_text().is_some_and(|t| t.contains("could not be saved") && t.contains("the disk is full")),
+        "{:?}",
+        h.state().toast_text()
+    );
+    // Names of a kind it doesn't make: told so, nothing made.
+    host.full.store(false, std::sync::atomic::Ordering::SeqCst);
+    for junk in ["D:/Videos/Clip.xyz", "D:/Videos/Clip.sgcraft", "D:/Videos/Clip.", "D:/Videos/Clip.mp4 "] {
+        h.get_by_label(SAVE_AS).click();
+        h.run_steps(2);
+        *host.answer.lock().unwrap() = Some(DialogResult::SaveTo(junk.into()));
+        h.run_steps(2);
+        assert!(host.jobs.lock().unwrap().is_empty(), "{junk}");
+        assert!(h.state().toast_text().is_some_and(|t| t.contains("isn't a kind of file")), "{junk}: {:?}", h.state().toast_text());
+    }
+    assert!(host.files.lock().unwrap().is_empty());
+}
+
+/// The Video Editor's Save As, for the eye (SGC_SHOTS=<folder>): its button on the tool bar, and
+/// the File menu with Save As and Save the Frame as a Picture.
+#[test]
+fn save_as_in_the_video_editor_for_the_eye() {
+    let Ok(dir) = std::env::var("SGC_SHOTS") else { return };
+    let host = CaptionHost::default();
+    let mut h = caption_harness(meeting(), host);
+    crate::install_fonts(&h.ctx);
+    h.run_steps(3);
+    let button = h.get_by_label(SAVE_AS).rect().center();
+    h.hover_at(button);
+    h.run_steps(4);
+    if let Ok(img) = h.render() {
+        let _ = img.save(format!("{dir}/save-as-video-editor.png"));
+    }
+    h.get_by_label("File").click();
+    h.run_steps(3);
+    if let Ok(img) = h.render() {
+        let _ = img.save(format!("{dir}/save-as-video-editor-menu.png"));
+    }
+}
+
 #[test]
 fn just_the_chosen_stretch_is_made_with_its_own_captions_and_just_the_sound_as_a_wav() {
     use crate::services::VideoFormat;
@@ -835,7 +1036,8 @@ fn a_frame_is_saved_as_a_picture_and_opened_in_the_image_editor() {
         v.playhead = 1_500_000;
     }
     h.run_steps(1);
-    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+    // Ctrl+Shift+P (Ctrl+Shift+S is Save As).
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::P);
     h.run_steps(2);
     let (path, png) = host.written.lock().unwrap().pop().expect("a picture was written");
     assert_eq!(path, "C:/Captures/Production 0.01.5.png");

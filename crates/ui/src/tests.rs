@@ -881,7 +881,13 @@ struct DiskState {
     /// save, and its answer, waiting to be polled.
     save_answer: Option<String>,
     asked_save: Vec<String>,
+    /// The file types each save dialog offered.
+    asked_types: Vec<Vec<crate::services::Filter>>,
     dialog: Option<crate::services::DialogResult>,
+    /// Whether a picture can be made into a video here (as on the desktop), and the videos of
+    /// pictures asked for: their format, how long, where, and the picture's size.
+    videos: bool,
+    stills: Vec<(crate::services::VideoFormat, u32, String, (u32, u32))>,
     /// The captures handed to a program the owner chose (Open With).
     opened_with: Vec<String>,
 }
@@ -935,9 +941,10 @@ impl Services for Disk {
         Ok(())
     }
 
-    fn request_save(&self, suggested_name: &str, _filters: &[crate::services::Filter]) {
+    fn request_save(&self, suggested_name: &str, filters: &[crate::services::Filter]) {
         let mut s = self.0.borrow_mut();
         s.asked_save.push(suggested_name.to_string());
+        s.asked_types.push(filters.to_vec());
         s.dialog = Some(match s.save_answer.take() {
             Some(p) => crate::services::DialogResult::SaveTo(p),
             None => crate::services::DialogResult::Cancelled,
@@ -1024,6 +1031,42 @@ impl Services for Disk {
 
     fn file_exists(&self, path: &str) -> bool {
         self.0.borrow().files.contains_key(path)
+    }
+
+    fn picture_video_formats(&self) -> Vec<crate::services::VideoFormat> {
+        use crate::services::VideoFormat;
+        if self.0.borrow().videos { vec![VideoFormat::Mp4, VideoFormat::Gif, VideoFormat::Apng] } else { Vec::new() }
+    }
+
+    /// Made as the desktop makes it (in a folder of the test's own), then kept on the fake disk;
+    /// a disk that fails writes says so when it's done.
+    fn export_picture_video(&self, job: crate::services::PictureVideoJob) -> Result<crate::services::VideoExport, String> {
+        use crate::services::VideoFormat;
+        use screengrabcraft_media::export::{Codec, StillAs, export_picture};
+        let x = crate::services::VideoExport::default();
+        let size = (job.picture.width(), job.picture.height());
+        self.0.borrow_mut().stills.push((job.format, job.length_ms, job.out.clone(), size));
+        let result = if self.0.borrow().fail_writes {
+            Err("the disk is full".to_string())
+        } else {
+            let made = match job.format {
+                VideoFormat::Gif => StillAs::Gif,
+                VideoFormat::Apng => StillAs::Apng,
+                _ => StillAs::Mp4(Codec::Av1),
+            };
+            let dir = std::env::temp_dir().join(format!("sgc-ui-still-{}-{}", std::process::id(), self.0.borrow().stills.len()));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let file = dir.join("made");
+            let made = export_picture(&job.picture, made, u64::from(job.length_ms) * 1000, &file, &x.progress, &x.cancel);
+            let bytes = made.map_err(|e| e.to_string()).and_then(|_| std::fs::read(&file).map_err(|e| e.to_string()));
+            let _ = std::fs::remove_dir_all(&dir);
+            bytes.map(|b| {
+                self.put(&job.out, b);
+                job.out.clone()
+            })
+        };
+        *x.done.lock().unwrap() = Some(result);
+        Ok(x)
     }
 }
 
@@ -1275,6 +1318,198 @@ fn a_failed_save_keeps_the_window_open_and_offers_save_as() {
     h.get_by_label("Discard Changes").click();
     h.run_steps(3);
     assert!(h.state().quit_requested, "let go on the owner's word");
+}
+
+/// The Image Editor's Save As button, as screen readers (and tests) know it.
+const SAVE_AS: &str = "Save As: the project, a picture, or a short video of it (Ctrl+Shift+S)";
+
+/// How many pixels of a picture aren't white.
+fn drawn_on(pic: &Raster) -> usize {
+    pic.pixels().chunks(4).filter(|p| p[..3] != [255, 255, 255]).count()
+}
+
+/// An animated PNG's frames as a player shows them, and each one's time (ms).
+fn apng_frames(bytes: Vec<u8>) -> Vec<(Raster, u32)> {
+    use image::AnimationDecoder;
+    let dec = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).unwrap().apng().unwrap();
+    dec.into_frames()
+        .map(|f| {
+            let f = f.unwrap();
+            let (num, den) = f.delay().numer_denom_ms();
+            let img = f.into_buffer();
+            (Raster::new(img.width(), img.height(), img.into_raw()).unwrap(), num / den.max(1))
+        })
+        .collect()
+}
+
+#[test]
+fn save_as_is_one_dialog_of_the_project_pictures_and_videos_and_a_picture_type_saves_the_picture() {
+    let disk = Disk::with(&[("captures/a.png", png(400, 300, Color::WHITE))]);
+    disk.0.borrow_mut().videos = true;
+    let mut h = on_disk(&disk, Some("captures/a.png"));
+    draw_arrow(&mut h);
+    disk.0.borrow_mut().save_answer = Some("exports/a.jpg".into());
+    h.get_by_label(SAVE_AS).click();
+    h.run_steps(2);
+    let types = disk.0.borrow().asked_types.last().cloned().unwrap();
+    let names: Vec<&str> = types.iter().map(|f| f.0).collect();
+    assert_eq!(names.first(), Some(&"ScreenGrabCraft project"), "named as the project to begin with");
+    for n in ["PNG picture", "JPEG picture", "WebP picture (lossless)", "GIF picture", "PDF document", "MP4 video", "Animated PNG"] {
+        assert!(names.contains(&n), "{n}: {names:?}");
+    }
+    assert_eq!(disk.0.borrow().asked_save.last().map(String::as_str), Some("a.sgcraft"));
+    // A picture's name: the picture, its arrow drawn, as that kind of picture.
+    let jpg = disk.get("exports/a.jpg").expect("the picture was written");
+    assert!(jpg.starts_with(&[0xFF, 0xD8]), "a JPEG");
+    let pic = screengrabcraft_render::decode(&jpg).unwrap();
+    assert_eq!((pic.width(), pic.height()), (400, 300));
+    assert!(drawn_on(&pic) > 200, "the arrow is on it");
+    assert!(h.state().toast_text().is_some_and(|t| t.contains("a.jpg")), "{:?}", h.state().toast_text());
+    // Ctrl+S still saves the project where it was, with no dialog.
+    let asked = disk.0.borrow().asked_save.len();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run_steps(1);
+    assert!(disk.writes().contains(&"captures/a.sgcraft".to_string()), "{:?}", disk.writes());
+    assert_eq!(disk.0.borrow().asked_save.len(), asked);
+}
+
+#[test]
+fn save_as_a_video_type_makes_a_short_video_of_the_picture_as_drawn() {
+    use crate::save_as::StillStep;
+    use crate::services::VideoFormat;
+    let disk = Disk::with(&[("captures/a.png", png(400, 300, Color::WHITE))]);
+    disk.0.borrow_mut().videos = true;
+    let mut h = on_disk(&disk, Some("captures/a.png"));
+    draw_arrow(&mut h);
+    // Animated PNG, by Ctrl+Shift+S: Save as a Video asks how long (five seconds to begin with).
+    disk.0.borrow_mut().save_answer = Some("exports/a.apng".into());
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+    h.run_steps(4);
+    for label in ["a.apng", "Format", "How long"] {
+        assert!(h.query_all_by_label(label).next().is_some(), "{label}");
+    }
+    match h.state_mut().still.as_mut() {
+        Some(StillStep::Choose(c)) => {
+            assert_eq!((c.format, c.seconds), (VideoFormat::Apng, 5));
+            c.seconds = 3;
+        }
+        _ => panic!("Save as a Video is open"),
+    }
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    let (format, ms, out, size) = disk.0.borrow().stills.last().cloned().unwrap();
+    assert_eq!((format, ms, out.as_str(), size), (VideoFormat::Apng, 3000, "exports/a.apng", (400, 300)));
+    let frames = apng_frames(disk.get("exports/a.apng").expect("the video was written"));
+    assert_eq!(frames.len(), 1, "one picture");
+    assert_eq!(frames[0].1, 3000, "shown for three seconds");
+    assert_eq!((frames[0].0.width(), frames[0].0.height()), (400, 300));
+    assert!(drawn_on(&frames[0].0) > 200, "the arrow is on it");
+    assert!(h.state().still.is_none());
+    assert!(h.state().toast_text().is_some_and(|t| t.contains("a.apng")), "{:?}", h.state().toast_text());
+
+    // MP4, by the dialog's type; the length asked last time offered again; changed to a GIF in
+    // the window, its name follows.
+    disk.0.borrow_mut().save_answer = Some("exports/a.mp4".into());
+    h.get_by_label(SAVE_AS).click();
+    h.run_steps(4);
+    match h.state_mut().still.as_mut() {
+        Some(StillStep::Choose(c)) => {
+            assert_eq!((c.format, c.seconds, c.path.as_str()), (VideoFormat::Mp4, 3, "exports/a.mp4"));
+            c.seconds = 1;
+        }
+        _ => panic!("Save as a Video is open"),
+    }
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    let mp4 = disk.get("exports/a.mp4").expect("the MP4 was written");
+    assert!(mp4.windows(4).any(|w| w == b"ftyp") && mp4.windows(4).any(|w| w == b"moov"), "an MP4");
+
+    disk.0.borrow_mut().save_answer = Some("exports/b.apng".into());
+    h.get_by_label(SAVE_AS).click();
+    h.run_steps(4);
+    if let Some(StillStep::Choose(c)) = h.state_mut().still.as_mut() {
+        c.format = VideoFormat::Gif;
+        c.path = std::path::Path::new(&c.path).with_extension("gif").to_string_lossy().to_string();
+    }
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    let gif = disk.get("exports/b.gif").expect("the GIF was written");
+    assert!(gif.starts_with(b"GIF89a"));
+    let (format, ms, ..) = disk.0.borrow().stills.last().cloned().unwrap();
+    assert_eq!((format, ms), (VideoFormat::Gif, 1000));
+
+    // Cancel: nothing made.
+    let made = disk.0.borrow().stills.len();
+    disk.0.borrow_mut().save_answer = Some("exports/c.apng".into());
+    h.get_by_label(SAVE_AS).click();
+    h.run_steps(4);
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    assert!(h.state().still.is_none());
+    assert_eq!(disk.0.borrow().stills.len(), made);
+}
+
+#[test]
+fn save_as_that_cannot_be_written_says_why_and_never_panics() {
+    let disk = Disk::with(&[("captures/a.png", png(400, 300, Color::WHITE))]);
+    disk.0.borrow_mut().videos = true;
+    let mut h = on_disk(&disk, Some("captures/a.png"));
+    draw_arrow(&mut h);
+    h.run_steps(6);
+    disk.0.borrow_mut().fail_writes = true;
+    // A video that can't be written: the owner is told why.
+    disk.0.borrow_mut().save_answer = Some("Z:/nowhere/a.apng".into());
+    h.get_by_label(SAVE_AS).click();
+    h.run_steps(4);
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    assert!(h.state().still.is_none());
+    assert!(
+        h.state().toast_text().is_some_and(|t| t.contains("could not be made") && t.contains("the disk is full")),
+        "{:?}",
+        h.state().toast_text()
+    );
+    // A picture that can't be written: told too.
+    disk.0.borrow_mut().save_answer = Some("Z:/nowhere/a.webp".into());
+    h.get_by_label(SAVE_AS).click();
+    h.run_steps(2);
+    assert!(h.state().toast_text().is_some_and(|t| t.contains("the disk is full")), "{:?}", h.state().toast_text());
+    // Names of no type it knows, or none at all: the project, under that name.
+    disk.0.borrow_mut().fail_writes = false;
+    for junk in ["exports/a.xyz", "exports/b", "exports/.", "exports/c.apng.", "exports/d.mp4 "] {
+        disk.0.borrow_mut().save_answer = Some(junk.into());
+        h.get_by_label(SAVE_AS).click();
+        h.run_steps(2);
+        assert!(h.state().still.is_none(), "{junk}");
+    }
+    assert!(disk.get("exports/a.xyz.sgcraft").is_some() && disk.get("exports/b.sgcraft").is_some());
+}
+
+/// The Image Editor's Save As, for the eye (SGC_SHOTS=<folder>): its button on the tool bar,
+/// and Save as a Video.
+#[test]
+fn save_as_in_the_image_editor_for_the_eye() {
+    let Ok(dir) = std::env::var("SGC_SHOTS") else { return };
+    let disk = Disk::with(&[("captures/Login page.png", png(900, 560, Color::rgb(0xF4, 0xF6, 0xFA)))]);
+    disk.0.borrow_mut().videos = true;
+    let mut h = on_disk(&disk, Some("captures/Login page.png"));
+    crate::install_fonts(&h.ctx);
+    draw_arrow(&mut h);
+    h.run_steps(3);
+    let button = h.get_by_label(SAVE_AS).rect().center();
+    h.hover_at(button);
+    h.run_steps(4);
+    if let Ok(img) = h.render() {
+        let _ = img.save(format!("{dir}/save-as-image-editor.png"));
+    }
+    disk.0.borrow_mut().save_answer = Some("C:/Users/You/Videos/Login page.apng".into());
+    // (Its tip is showing, by the same name: the button is pressed by what it does.)
+    h.hover_at(pos2(600.0, 500.0));
+    h.state_mut().save_as();
+    h.run_steps(6);
+    if let Ok(img) = h.render() {
+        let _ = img.save(format!("{dir}/save-as-image-editor-video.png"));
+    }
 }
 
 #[test]

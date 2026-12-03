@@ -28,6 +28,8 @@ pub enum Icon {
     Redo,
     Copy,
     Save,
+    /// Save As: the disk of Save, with a pen giving it a name of its own.
+    SaveAs,
     Open,
     Capture,
     ZoomIn,
@@ -399,6 +401,14 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.rect_stroke(rect_at(3.5, 3.5, 16.5, 16.5), 1.5 * u, stroke, StrokeKind::Middle);
             p.rect_filled(rect_at(6.5, 3.5, 13.5, 8.0), 0.0, color);
             p.rect_stroke(rect_at(6.0, 11.0, 14.0, 16.5), 0.0, stroke, StrokeKind::Middle);
+        }
+        Icon::SaveAs => {
+            // The disk, smaller, at the top left; a pen slanting up across its lower right corner.
+            p.rect_stroke(rect_at(2.5, 2.5, 13.5, 13.5), 1.5 * u, stroke, StrokeKind::Middle);
+            p.rect_filled(rect_at(5.0, 2.5, 11.0, 6.0), 0.0, color);
+            p.rect_stroke(rect_at(5.0, 9.0, 11.0, 13.5), 0.0, stroke, StrokeKind::Middle);
+            p.line_segment([at(11.2, 17.3), at(18.0, 10.5)], Stroke::new(w * 1.7, color));
+            fill_poly(vec![at(9.0, 19.5), at(10.0, 16.4), at(12.1, 18.5)], color);
         }
         Icon::Open | Icon::Folder => {
             poly(vec![at(2.5, 15.5), at(2.5, 4.5), at(7.5, 4.5), at(9.0, 6.5), at(17.5, 6.5), at(17.5, 15.5)], true);

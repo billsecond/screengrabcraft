@@ -5596,6 +5596,7 @@ dependencies = [
  "gif",
  "image",
  "log",
+ "png",
  "proptest",
  "qrcode",
  "rqrr",
