@@ -91,6 +91,8 @@ mod quick_tests;
 #[cfg(test)]
 mod shapes_tests;
 #[cfg(test)]
+mod sources_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod video_tests;

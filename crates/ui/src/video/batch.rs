@@ -115,7 +115,19 @@ impl Batch {
                 Some(Ok(rec)) => {
                     // Its own edits (or as recorded), and the media they use read where it is.
                     let rec = Arc::new(rec);
-                    let timeline = rec.timeline.clone().map(|t| t.checked(&rec)).unwrap_or_else(|| Timeline::new(&rec));
+                    let mut timeline = rec.timeline.clone().map(|t| t.checked(&rec)).unwrap_or_else(|| Timeline::new(&rec));
+                    // The other recordings it plays from, read where they're kept (one not found
+                    // is black and silent in the video made, as in the editor).
+                    let others: Vec<(u32, String)> = timeline.sources.unread().into_iter().map(|s| (s.id, s.path.clone())).collect();
+                    for (id, kept) in others {
+                        let at = screengrabcraft_media::sources::resolved_path(Some(&path), &kept);
+                        match ed.services.open_recording(&at).and_then(|s| Recording::open(s).map_err(|e| e.to_string())) {
+                            Ok(other) => {
+                                timeline.attach_source(id, Arc::new(other));
+                            }
+                            Err(e) => log::warn!("a recording a video uses couldn't be read for it: {e}"),
+                        }
+                    }
                     let library = Arc::new(MediaLibrary::default());
                     let mut jobs = Vec::new();
                     for m in timeline.media.iter().take(screengrabcraft_media::layers::MAX_MEDIA) {

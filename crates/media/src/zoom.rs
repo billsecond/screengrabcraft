@@ -152,8 +152,23 @@ pub const MAX_FOLLOW: usize = 300;
 /// about the clicks' middle. Clicks the edits leave out make none, nor do those where a zoom is
 /// already. Those close together touch, so the picture pans from one to the next.
 pub fn follow_clicks(timeline: &Timeline, clicks: &[ClickAt], share_of: f32) -> Vec<Item> {
+    follow_clicks_of(timeline, &[Pointing { source: 0, way: &[], clicks }], share_of)
+}
+
+/// One of the video's recordings' pointer, to follow: which recording (0: the video's own), where
+/// the pointer went while it showed, and its clicks (its own time, shares of its screen).
+#[derive(Clone, Copy, Debug)]
+pub struct Pointing<'a> {
+    pub source: u32,
+    pub way: &'a [PointerAt],
+    pub clicks: &'a [ClickAt],
+}
+
+/// [`follow_clicks`], with the clicks of every recording the video's screens play from, each
+/// where its own screen shows them.
+pub fn follow_clicks_of(timeline: &Timeline, pointing: &[Pointing<'_>], share_of: f32) -> Vec<Item> {
     let s = share(share_of);
-    let on = clicks_on(timeline, clicks);
+    let on = clicks_on(timeline, pointing);
     // Runs of clicks: near in time, and inside one frame.
     let mut runs: Vec<Vec<(u64, f32, f32)>> = Vec::new();
     for c in on {
@@ -207,21 +222,31 @@ pub fn follow_clicks(timeline: &Timeline, clicks: &[ClickAt], share_of: f32) -> 
 }
 
 /// Where each click plays on the timeline (a clip played twice shows it twice), in order, its
-/// place kept on the screen. Clicks the edits leave out, or that aren't numbers, are left out.
-fn clicks_on(timeline: &Timeline, clicks: &[ClickAt]) -> Vec<(u64, f32, f32)> {
-    let Some(track) = timeline.find(StreamKind::Screen).and_then(|i| timeline.tracks.get(i)) else { return Vec::new() };
+/// place kept on the screen: each recording's where its screen's clips play them (with several
+/// screens, where that one is the one playing). Clicks the edits leave out, or that aren't
+/// numbers, are left out.
+fn clicks_on(timeline: &Timeline, pointing: &[Pointing<'_>]) -> Vec<(u64, f32, f32)> {
+    let screens: Vec<usize> = (0..timeline.tracks.len()).filter(|&i| timeline.tracks.get(i).is_some_and(|t| t.kind == StreamKind::Screen)).collect();
+    let several = screens.len() > 1;
     let mut on: Vec<(u64, f32, f32)> = Vec::new();
-    for c in track.clips.iter().filter(|c| !c.hold) {
-        for k in clicks.iter().take(100_000) {
-            if !(k.x.is_finite() && k.y.is_finite()) {
-                continue;
+    for p in pointing.iter().take(crate::sources::MAX_SOURCES + 1) {
+        for &ti in &screens {
+            let Some(track) = timeline.tracks.get(ti).filter(|t| t.source == p.source) else { continue };
+            for c in track.clips.iter().filter(|c| !c.hold) {
+                for k in p.clicks.iter().take(100_000) {
+                    if !(k.x.is_finite() && k.y.is_finite()) {
+                        continue;
+                    }
+                    if let Some(at) = c.time_of(k.t)
+                        && (!several || timeline.screen_playing_at(at) == Some(ti))
+                    {
+                        on.push((at, k.x.clamp(0.0, 1.0), k.y.clamp(0.0, 1.0)));
+                    }
+                }
+                if on.len() >= MAX_CLICKS_ON {
+                    break;
+                }
             }
-            if let Some(at) = c.time_of(k.t) {
-                on.push((at, k.x.clamp(0.0, 1.0), k.y.clamp(0.0, 1.0)));
-            }
-        }
-        if on.len() >= MAX_CLICKS_ON {
-            break;
         }
     }
     on.sort_by_key(|c| c.0);
@@ -598,29 +623,35 @@ fn chase(want: &[Option<(f32, f32)>], tune: &Tune, step: u64) -> Vec<(u64, [f64;
 
 /// The camera's way over the edited video, a moment every `step` µs: when, and its frame's left,
 /// top and size.
-fn camera(timeline: &Timeline, way: &[PointerAt], clicks: &[ClickAt], how: Follow) -> Vec<(u64, [f64; 3])> {
-    let Some(screen) = timeline.find(StreamKind::Screen) else { return Vec::new() };
-    let way = clean_way(way);
+fn camera(timeline: &Timeline, pointing: &[Pointing<'_>], how: Follow) -> Vec<(u64, [f64; 3])> {
+    if timeline.find(StreamKind::Screen).is_none() {
+        return Vec::new();
+    }
+    let ways: Vec<(u32, Vec<PointerAt>)> =
+        pointing.iter().take(crate::sources::MAX_SOURCES + 1).map(|p| (p.source, clean_way(p.way))).filter(|(_, w)| !w.is_empty()).collect();
     let length = timeline.length().min(u64::MAX / 8);
-    if way.is_empty() || length == 0 {
+    if ways.is_empty() || length == 0 {
         return Vec::new();
     }
     let tune = Tune::of(how);
     let step = (1_000_000 / FOLLOW_HZ).max(length / FOLLOW_STEPS).max(1);
     let n = usize::try_from(length / step).unwrap_or(0).saturating_add(1);
-    // Where the pointer is at each moment, as the video shows it: none where the screen doesn't
-    // play, or the pointer is hidden.
+    // Where the pointer is at each moment, as the video shows it: that of the recording whose
+    // screen plays then, at its time; none where no screen plays, or the pointer is hidden.
     let pos: Vec<Option<(f32, f32)>> = (0..n)
         .map(|i| {
-            let src = timeline.source_time(screen, (i as u64).saturating_mul(step))?;
-            if timeline.pointer_hidden_at(src) {
+            let t = (i as u64).saturating_mul(step);
+            let screen = timeline.screen_playing_at(t)?;
+            let source = timeline.tracks.get(screen)?.source;
+            let src = timeline.source_time(screen, t)?;
+            if source == 0 && timeline.pointer_hidden_at(src) {
                 return None;
             }
-            pointer_at(&way, src)
+            ways.iter().find(|(s, _)| *s == source).and_then(|(_, way)| pointer_at(way, src))
         })
         .collect();
     let others: Vec<(u64, u64)> = zooms(timeline).iter().map(|z| (z.at, z.end())).collect();
-    let want = tidy(aims(&pos, &clicks_on(timeline, clicks), &tune, step), &others, step);
+    let want = tidy(aims(&pos, &clicks_on(timeline, pointing), &tune, step), &others, step);
     let mut cam = chase(&want, &tune, step);
     // The last moment is the video's end (a zoom still in then lasts to it).
     if let Some(last) = cam.last_mut() {
@@ -639,7 +670,7 @@ fn view_of(v: [f64; 3]) -> View {
 /// The way a camera that follows the pointer goes over the edited video (as [`follow_pointer`]
 /// keeps it), [`FOLLOW_HZ`] moments a second: when (timeline time), and what it shows.
 pub fn follow_path(timeline: &Timeline, way: &[PointerAt], clicks: &[ClickAt], how: Follow) -> Vec<(u64, View)> {
-    camera(timeline, way, clicks, how).into_iter().map(|(t, v)| (t, view_of(v))).collect()
+    camera(timeline, &[Pointing { source: 0, way, clicks }], how).into_iter().map(|(t, v)| (t, view_of(v))).collect()
 }
 
 /// Zooms that make the video follow the pointer, as a camera would: in about `how.zoom` times
@@ -651,7 +682,13 @@ pub fn follow_path(timeline: &Timeline, way: &[PointerAt], clicks: &[ClickAt], h
 /// one or more for each stretch in, those of a stretch touching (at most [`MAX_KEYS`] keyframes
 /// each). Nothing near another zoom; nothing at all from an empty or junk way.
 pub fn follow_pointer(timeline: &Timeline, way: &[PointerAt], clicks: &[ClickAt], how: Follow) -> Vec<Item> {
-    let cam = camera(timeline, way, clicks, how);
+    follow_pointer_of(timeline, &[Pointing { source: 0, way, clicks }], how)
+}
+
+/// [`follow_pointer`], following the pointer of every recording the video's screens play from:
+/// at each moment that of the one whose screen plays, at its time.
+pub fn follow_pointer_of(timeline: &Timeline, pointing: &[Pointing<'_>], how: Follow) -> Vec<Item> {
+    let cam = camera(timeline, pointing, how);
     let others: Vec<(u64, u64)> = zooms(timeline).iter().map(|z| (z.at, z.end())).collect();
     let mut out: Vec<Item> = Vec::new();
     for (a, b) in stretches_in(&cam) {
@@ -919,6 +956,7 @@ mod tests {
             pointer_paths: Vec::new(),
             camera_full: Vec::new(),
             cameras: Vec::new(),
+            sources: Default::default(),
         };
         tl.layers.push(Layer { id: 1, name: "Zoom".to_string(), items, ..Layer::default() });
         tl
@@ -997,6 +1035,7 @@ mod follow_tests {
                 locked: false,
                 solo: false,
                 mono: false,
+                source: 0,
             }],
             camera: Default::default(),
             captions: Default::default(),
@@ -1014,6 +1053,7 @@ mod follow_tests {
             pointer_paths: Vec::new(),
             camera_full: Vec::new(),
             cameras: Vec::new(),
+            sources: Default::default(),
         };
         tl.layers.clear();
         tl
@@ -1081,6 +1121,7 @@ mod follow_pointer_tests {
                 locked: false,
                 solo: false,
                 mono: false,
+                source: 0,
             }],
             camera: Default::default(),
             captions: Default::default(),
@@ -1098,6 +1139,7 @@ mod follow_pointer_tests {
             pointer_paths: Vec::new(),
             camera_full: Vec::new(),
             cameras: Vec::new(),
+            sources: Default::default(),
         }
     }
 

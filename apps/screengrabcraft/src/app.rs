@@ -217,6 +217,9 @@ pub struct Service {
     ready_at: Option<Instant>,
     /// The editor has been asked out of the picture, and not yet back.
     editor_aside: bool,
+    /// Record More: the video (its file) the Video Production recording next started is for; when
+    /// it ends, it's handed to the video editor to be added to that video.
+    add_to: Option<String>,
     pub notice: Option<Notice>,
     pub recording: Option<Recording>,
     /// How the recording going on was started, to start it the same way again (Restart).
@@ -321,6 +324,7 @@ impl Service {
             ready_wanted: false,
             ready_at: None,
             editor_aside: false,
+            add_to: None,
             notice: None,
             recording: None,
             again: None,
@@ -475,13 +479,27 @@ impl Service {
     fn handle_args(&mut self, args: &[String]) {
         let mut it = args.iter();
         let mut acted = false;
+        // Record More: the video editor wants the recording for a video of its.
+        let add_to = launch::add_to_of(args).filter(|p| p.to_ascii_lowercase().ends_with(".sgvideo"));
         while let Some(a) = it.next() {
             match a.as_str() {
+                launch::ADD_TO => {
+                    // (Its video is read above; it goes with the capture asked for.)
+                    let _ = it.next();
+                }
                 "--capture" => {
                     acted = true;
                     let what = it.next().map(String::as_str).unwrap_or_default();
                     match (what.get(..7).filter(|p| p.eq_ignore_ascii_case("preset:")), CaptureMode::from_arg(what)) {
                         (Some(_), _) => self.run_preset_named(what.get(7..).unwrap_or_default()),
+                        (None, Some(CaptureMode::Production)) if add_to.is_some() => {
+                            self.start(CaptureMode::Production, 0);
+                            // Kept only if the Recorder came up for it (not refused while recording).
+                            if self.recorder.is_some() && self.recording.is_none() {
+                                self.add_to = add_to.clone();
+                                log::info!("record more: the recording is for a video being edited");
+                            }
+                        }
                         (None, Some(m)) => self.start(m, 0),
                         (None, None) => self.notify(
                             "Unknown capture",
@@ -734,6 +752,10 @@ impl Service {
                 true,
             );
             return;
+        }
+        // Another recording asked for: not Record More's (that one is set again after this).
+        if !mode.is_still() {
+            self.add_to = None;
         }
         self.preset = preset;
         // Video Production starts at its Recorder, where the area and the inputs are chosen.
@@ -1387,9 +1409,16 @@ impl Service {
             Ok(record::Output::Production(path)) => {
                 // Its captions are made after it (the editor shows them when they come).
                 let mut args = vec![path.to_string_lossy().to_string()];
+                let add_to = self.add_to.take();
                 if self.settings.production.captions && (self.settings.production.microphone || self.settings.production.system_sound) {
                     self.captions.push(path.clone(), false);
-                    args.insert(0, launch::CAPTIONS_COMING.to_string());
+                    if add_to.is_none() {
+                        args.insert(0, launch::CAPTIONS_COMING.to_string());
+                    }
+                }
+                // Record More's: for the video that asked, to be added to it there.
+                if let Some(video) = add_to {
+                    args.splice(0..0, [launch::ADD_TO.to_string(), video]);
                 }
                 // In the video editor, a window of its own: the picture editor comes back as it was.
                 if launch::open_video_editor(&launch::capture_args(&args)).is_err() {
@@ -1399,6 +1428,8 @@ impl Service {
             Ok(record::Output::Cancelled) => {}
             Err(e) => self.notify("The recording failed", e, None, None, true),
         }
+        // Record More's ask is for this recording only.
+        self.add_to = None;
         if let Some((text, detail)) = missing {
             self.notify(text, detail, None, None, true);
         }

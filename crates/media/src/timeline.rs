@@ -5,9 +5,12 @@
 //! Times are in microseconds. Every edit keeps the clips of a track in order, apart, and inside
 //! what was recorded; anything else is refused with an error.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::recording::{Recording, StreamKind};
+use crate::sources::Sources;
 
 /// The shortest clip an edit leaves (shorter pieces are dropped).
 pub const MIN_CLIP_US: u64 = 20_000;
@@ -441,9 +444,17 @@ fn one() -> f32 {
     1.0
 }
 
+fn is_own(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Track {
+    /// The recording it plays from: 0 the video's own, else one of [`Timeline::sources`]
+    /// (edits saved before videos had several are all of the video's own).
+    #[serde(default, skip_serializing_if = "is_own")]
+    pub source: u32,
     pub stream: u8,
     pub kind: StreamKind,
     #[serde(default)]
@@ -800,17 +811,24 @@ pub struct Timeline {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub camera_full: Vec<[u64; 2]>,
     /// A recording of several cameras: where each camera but the first goes on the picture (the
-    /// first's is `camera`), one for each, by its track's stream.
+    /// first's is `camera`), one for each, by its track's recording and stream.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cameras: Vec<OtherCamera>,
+    /// The other recordings the video's tracks play from, besides its own (see
+    /// [`crate::sources`]).
+    #[serde(default, skip_serializing_if = "Sources::is_empty")]
+    pub sources: Sources,
 }
 
-/// A camera other than the first (of a recording of several), and its place on the picture: its
-/// corner or where it was dragged, its shape, size, border, mirroring. Nothing is taken away from
-/// its picture, and it doesn't fill the picture: those are the first camera's.
+/// A camera other than the first of its recording (of a recording of several), and its place on
+/// the picture: its corner or where it was dragged, its shape, size, border, mirroring. Nothing
+/// is taken away from its picture, and it doesn't fill the picture: those are the first camera's.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OtherCamera {
+    /// Its recording (0: the video's own).
+    #[serde(default, skip_serializing_if = "is_own")]
+    pub source: u32,
     pub stream: u8,
     #[serde(default)]
     pub layout: CameraLayout,
@@ -842,14 +860,97 @@ impl CameraLayout {
     }
 }
 
-/// The camera streams of `tracks` but the first (the lowest), in order: each one's place among
-/// the other cameras.
-fn other_camera_streams(tracks: &[Track]) -> Vec<u8> {
-    let mut s: Vec<u8> = tracks.iter().filter(|t| t.kind == StreamKind::Camera).map(|t| t.stream).collect();
+/// The cameras of `tracks` (by recording and stream) but the first of each recording (the
+/// lowest), in order: each one's place among the other cameras.
+fn other_camera_keys(tracks: &[Track]) -> Vec<(u32, u8)> {
+    let mut s: Vec<(u32, u8)> = tracks.iter().filter(|t| t.kind == StreamKind::Camera).map(|t| (t.source, t.stream)).collect();
     s.sort_unstable();
     s.dedup();
-    s.into_iter().skip(1).collect()
+    let mut out = Vec::with_capacity(s.len());
+    for (k, key) in s.iter().enumerate() {
+        // The first of its recording leads it.
+        if k.checked_sub(1).and_then(|p| s.get(p)).is_some_and(|before| before.0 == key.0) {
+            out.push(*key);
+        }
+    }
+    out
 }
+
+/// A track's clips made safe for what its recording has (`source` µs of it; a kind it really
+/// is): kept inside it and apart, in order, sounds' fades and pictures' holds where they go, its
+/// volume line clean.
+fn checked_track(mut t: Track, kind: StreamKind, source: u64) -> Track {
+    t.kind = kind;
+    t.name = t.name.as_deref().and_then(clean_name);
+    t.volume = if t.volume.is_finite() { t.volume.clamp(0.0, 2.0) } else { 1.0 };
+    t.denoise = if t.denoise.is_finite() && !t.kind.is_video() { t.denoise.clamp(0.0, 1.0) } else { 0.0 };
+    t.solo = t.solo && !t.kind.is_video();
+    t.mono = t.mono && !t.kind.is_video();
+    // The volume line: of sound, levels in range, in order, one to a moment, not too many.
+    t.points.truncate(MAX_VOLUME_POINTS);
+    if t.kind.is_video() {
+        t.points.clear();
+    }
+    for p in &mut t.points {
+        p.at = p.at.min(u64::MAX / 4);
+        p.level = if p.level.is_finite() { p.level.clamp(0.0, 2.0) } else { 1.0 };
+    }
+    t.points.sort_by_key(|p| p.at);
+    t.points.dedup_by_key(|p| p.at);
+    let sound = !t.kind.is_video();
+    let mut clips: Vec<Clip> = t
+        .clips
+        .iter()
+        .filter_map(|c| {
+            // A held frame: a picture track's, of a moment recorded, not too long.
+            if c.hold {
+                let len = c.len.min(MAX_HOLD_US);
+                return (!sound && source > 0 && len >= MIN_CLIP_US).then_some(Clip {
+                    transition: c.transition.map(|x| checked_transition(x, sound)),
+                    colour: c.colour.filter(|k| *k < CLIP_COLOURS),
+                    group: c.group,
+                    look: c.look.checked(),
+                    ..Clip::held(c.at.min(u64::MAX / 4), c.from.min(source - 1), len)
+                });
+            }
+            let speed = c.speed.clamp(MIN_SPEED, MAX_SPEED);
+            let from = c.from.min(source);
+            let most = Clip { speed, ..Clip::new(0, from, 0) }.played(source - from);
+            let len = c.len.min(most);
+            let fade = |f: u64| if sound { f.min(MAX_FADE_US) } else { 0 };
+            (len >= MIN_CLIP_US).then_some(Clip {
+                at: c.at.min(u64::MAX / 4),
+                from,
+                len,
+                speed,
+                fade_in: fade(c.fade_in),
+                fade_out: fade(c.fade_out),
+                hold: false,
+                transition: c.transition.map(|x| checked_transition(x, sound)),
+                colour: c.colour.filter(|k| *k < CLIP_COLOURS),
+                group: c.group,
+                reverse: c.reverse,
+                look: c.look.checked(),
+            })
+        })
+        .take(10_000)
+        .collect();
+    clips.sort_by_key(|c| c.at);
+    let mut kept: Vec<Clip> = Vec::with_capacity(clips.len());
+    for c in clips {
+        if kept.last().is_none_or(|l| l.end() <= c.at) {
+            kept.push(c);
+        }
+    }
+    t.clips = kept;
+    t
+}
+
+/// The most tracks a video has, its own recording's and the others' together.
+pub const MAX_TRACKS: usize = 64;
+
+/// How long a track of a recording that isn't read (yet) may be: as long as anything is.
+const UNKNOWN_LEN: u64 = u64::MAX / 4;
 
 /// A moment marked on the timeline, with a name: a chapter of the video made.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -903,6 +1004,7 @@ impl Timeline {
                 let len = rec.stream_duration(s.id);
                 let clips = if len >= MIN_CLIP_US { vec![Clip::new(0, 0, len)] } else { Vec::new() };
                 Track {
+                    source: 0,
                     stream: s.id,
                     kind: s.kind,
                     muted: false,
@@ -917,10 +1019,10 @@ impl Timeline {
                 }
             })
             .collect::<Vec<Track>>();
-        let cameras = other_camera_streams(&tracks)
+        let cameras = other_camera_keys(&tracks)
             .into_iter()
             .enumerate()
-            .map(|(rank, stream)| OtherCamera { stream, layout: other_camera_layout(rank) })
+            .map(|(rank, (source, stream))| OtherCamera { source, stream, layout: other_camera_layout(rank) })
             .collect();
         Timeline {
             tracks,
@@ -940,107 +1042,62 @@ impl Timeline {
             pointer_paths: Vec::new(),
             camera_full: Vec::new(),
             cameras,
+            sources: Sources::default(),
         }
     }
 
     /// Edits read from a file, made safe for this recording: tracks it doesn't have go, tracks
-    /// it has come back whole, clips are kept inside what was recorded and apart.
+    /// it has come back whole, clips are kept inside what was recorded and apart. Tracks of the
+    /// other recordings listed are kept (inside what each has, if it's been read); those of a
+    /// recording not listed go.
     pub fn checked(mut self, rec: &Recording) -> Timeline {
         let fresh = Timeline::new(rec);
+        let sources = std::mem::take(&mut self.sources).checked();
         // In the order they were left in (the owner may have moved them), each once; then any the
         // recording has that weren't saved.
         let mut order: Vec<Track> = Vec::new();
-        for t in std::mem::take(&mut self.tracks).into_iter().take(64) {
-            if fresh.tracks.iter().any(|f| f.stream == t.stream) && !order.iter().any(|o| o.stream == t.stream) {
+        for t in std::mem::take(&mut self.tracks).into_iter().take(MAX_TRACKS * 2) {
+            let known = if t.source == 0 { fresh.tracks.iter().any(|f| f.stream == t.stream) } else { sources.get(t.source).is_some() };
+            if known && !order.iter().any(|o| o.source == t.source && o.stream == t.stream) && order.len() < MAX_TRACKS {
                 order.push(t);
             }
         }
         for f in &fresh.tracks {
-            if !order.iter().any(|o| o.stream == f.stream) {
+            if !order.iter().any(|o| o.source == 0 && o.stream == f.stream) {
                 order.push(f.clone());
             }
         }
         let mut tracks = Vec::new();
-        for mut t in order {
-            let Some(f) = fresh.tracks.iter().find(|f| f.stream == t.stream) else { continue };
-            t.kind = f.kind;
-            t.name = t.name.as_deref().and_then(clean_name);
-            t.volume = if t.volume.is_finite() { t.volume.clamp(0.0, 2.0) } else { 1.0 };
-            t.denoise = if t.denoise.is_finite() && !t.kind.is_video() { t.denoise.clamp(0.0, 1.0) } else { 0.0 };
-            t.solo = t.solo && !t.kind.is_video();
-            t.mono = t.mono && !t.kind.is_video();
-            // The volume line: of sound, levels in range, in order, one to a moment, not too many.
-            t.points.truncate(MAX_VOLUME_POINTS);
-            if t.kind.is_video() {
-                t.points.clear();
+        for t in order {
+            if t.source == 0 {
+                let Some(f) = fresh.tracks.iter().find(|f| f.stream == t.stream) else { continue };
+                let (kind, len) = (f.kind, rec.stream_duration(t.stream));
+                tracks.push(checked_track(t, kind, len));
+            } else {
+                // Another recording's: what it has, if it's been read; else as saved.
+                let read = sources.recording(t.source).and_then(|r| r.stream(t.stream).map(|s| (s.kind, r.stream_duration(t.stream))));
+                let (kind, len) = read.unwrap_or((t.kind, UNKNOWN_LEN));
+                tracks.push(checked_track(t, kind, len));
             }
-            for p in &mut t.points {
-                p.at = p.at.min(u64::MAX / 4);
-                p.level = if p.level.is_finite() { p.level.clamp(0.0, 2.0) } else { 1.0 };
-            }
-            t.points.sort_by_key(|p| p.at);
-            t.points.dedup_by_key(|p| p.at);
-            let sound = !t.kind.is_video();
-            let source = rec.stream_duration(t.stream);
-            let mut clips: Vec<Clip> = t
-                .clips
-                .iter()
-                .filter_map(|c| {
-                    // A held frame: a picture track's, of a moment recorded, not too long.
-                    if c.hold {
-                        let len = c.len.min(MAX_HOLD_US);
-                        return (!sound && source > 0 && len >= MIN_CLIP_US).then_some(Clip {
-                            transition: c.transition.map(|x| checked_transition(x, sound)),
-                            colour: c.colour.filter(|k| *k < CLIP_COLOURS),
-                            group: c.group,
-                            look: c.look.checked(),
-                            ..Clip::held(c.at.min(u64::MAX / 4), c.from.min(source - 1), len)
-                        });
-                    }
-                    let speed = c.speed.clamp(MIN_SPEED, MAX_SPEED);
-                    let from = c.from.min(source);
-                    let most = Clip { speed, ..Clip::new(0, from, 0) }.played(source - from);
-                    let len = c.len.min(most);
-                    let fade = |f: u64| if sound { f.min(MAX_FADE_US) } else { 0 };
-                    (len >= MIN_CLIP_US).then_some(Clip {
-                        at: c.at.min(u64::MAX / 4),
-                        from,
-                        len,
-                        speed,
-                        fade_in: fade(c.fade_in),
-                        fade_out: fade(c.fade_out),
-                        hold: false,
-                        transition: c.transition.map(|x| checked_transition(x, sound)),
-                        colour: c.colour.filter(|k| *k < CLIP_COLOURS),
-                        group: c.group,
-                        reverse: c.reverse,
-                        look: c.look.checked(),
-                    })
-                })
-                .take(10_000)
-                .collect();
-            clips.sort_by_key(|c| c.at);
-            let mut kept: Vec<Clip> = Vec::with_capacity(clips.len());
-            for c in clips {
-                if kept.last().is_none_or(|l| l.end() <= c.at) {
-                    kept.push(c);
-                }
-            }
-            t.clips = kept;
-            tracks.push(t);
         }
         self.camera = self.camera.checked();
         // Each other camera's place: as saved, else in a corner of its own.
-        let cameras = other_camera_streams(&tracks)
+        let cameras = other_camera_keys(&tracks)
             .into_iter()
             .enumerate()
-            .map(|(rank, stream)| {
-                let saved = self.cameras.iter().take(64).find(|c| c.stream == stream).map(|c| c.layout.checked_other());
-                OtherCamera { stream, layout: saved.unwrap_or_else(|| other_camera_layout(rank)) }
+            .map(|(rank, (source, stream))| {
+                let saved = self.cameras.iter().take(MAX_TRACKS).find(|c| c.source == source && c.stream == stream).map(|c| c.layout.checked_other());
+                OtherCamera { source, stream, layout: saved.unwrap_or_else(|| other_camera_layout(rank)) }
             })
             .collect();
         // The camera full screen only where there's a camera (the first), inside what it recorded.
-        let camera_len = tracks.iter().filter(|t| t.kind == StreamKind::Camera).min_by_key(|t| t.stream).map(|t| rec.stream_duration(t.stream));
+        let camera_len = tracks.iter().filter(|t| t.kind == StreamKind::Camera).min_by_key(|t| (t.source, t.stream)).map(|t| {
+            if t.source == 0 {
+                rec.stream_duration(t.stream)
+            } else {
+                sources.recording(t.source).map_or(UNKNOWN_LEN, |r| r.stream_duration(t.stream))
+            }
+        });
         let camera_full = match camera_len {
             Some(len) => tidy(self.camera_full.into_iter().take(MAX_CAMERA_FULL * 4).collect(), len),
             None => Vec::new(),
@@ -1063,6 +1120,7 @@ impl Timeline {
             pointer_paths: crate::pointer::checked_paths(self.pointer_paths),
             camera_full,
             cameras,
+            sources,
         };
         checked.check_layers();
         // The markers: named, in order, one to a moment, not too many.
@@ -1088,58 +1146,214 @@ impl Timeline {
         self.tracks.get_mut(i).ok_or(EditError::NoTrack(i))
     }
 
-    /// The first track of a kind.
+    /// The first track of a kind: of the video's own recording if it has one, else of another.
     pub fn find(&self, kind: StreamKind) -> Option<usize> {
-        self.tracks.iter().position(|t| t.kind == kind)
+        self.tracks.iter().position(|t| t.kind == kind && t.source == 0).or_else(|| self.tracks.iter().position(|t| t.kind == kind))
+    }
+
+    /// The recording track `i` plays from: `own` (the video's own) for its own tracks, another
+    /// one if it's been read; none if it hasn't (missing: black and silent).
+    pub fn recording<'a>(&'a self, own: &'a Recording, source: u32) -> Option<&'a Recording> {
+        if source == 0 { Some(own) } else { self.sources.recording(source).map(Arc::as_ref) }
+    }
+
+    /// [`Timeline::recording`], to keep.
+    pub fn recording_arc(&self, own: &Arc<Recording>, source: u32) -> Option<Arc<Recording>> {
+        if source == 0 { Some(own.clone()) } else { self.sources.recording(source).cloned() }
+    }
+
+    /// Another recording the video uses, read by the host: its tracks play from it from now on,
+    /// as what it has (their kinds as it says). False if it isn't one of the video's.
+    pub fn attach_source(&mut self, id: u32, rec: Arc<Recording>) -> bool {
+        if id == 0 || !self.sources.attach(id, rec.clone()) {
+            return false;
+        }
+        for t in self.tracks.iter_mut().filter(|t| t.source == id) {
+            if let Some(s) = rec.stream(t.stream) {
+                t.kind = s.kind;
+            }
+        }
+        true
+    }
+
+    /// Another recording added to the video: its tracks for `streams` (none: every one it has),
+    /// each one clip of all it recorded from `at` on the timeline, put above the tracks there
+    /// (so its pictures are over theirs where both play). Those in `off` start hidden (a picture)
+    /// or muted (a sound): there, and shown again from their headers. Kept by `path` (see
+    /// [`crate::sources::stored_path`]). Its number, and its tracks' places.
+    pub fn add_recording(
+        &mut self,
+        path: &str,
+        rec: Arc<Recording>,
+        at: u64,
+        streams: Option<&[u8]>,
+        off: &[u8],
+    ) -> Result<(u32, Vec<usize>), EditError> {
+        if crate::sources::clean_path(path).is_none() {
+            return Err(EditError::Invalid("say which recording to add: its file".to_string()));
+        }
+        let chosen: Vec<&crate::recording::StreamInfo> = rec
+            .header
+            .streams
+            .iter()
+            .filter(|s| streams.is_none_or(|w| w.contains(&s.id)))
+            .filter(|s| rec.stream_duration(s.id) >= MIN_CLIP_US)
+            .collect();
+        if let Some(w) = streams
+            && let Some(bad) = w.iter().find(|id| rec.stream(**id).is_none())
+        {
+            return Err(EditError::Invalid(format!("the recording has no track {bad}")));
+        }
+        if chosen.is_empty() {
+            return Err(EditError::Invalid("there's nothing recorded to add".to_string()));
+        }
+        if self.tracks.len().saturating_add(chosen.len()) > MAX_TRACKS {
+            return Err(EditError::Invalid(format!("a video has at most {MAX_TRACKS} tracks")));
+        }
+        let at = at.min(u64::MAX / 4);
+        let id = self
+            .sources
+            .add(path, rec.clone())
+            .ok_or_else(|| EditError::Invalid(format!("a video uses at most {} other recordings", crate::sources::MAX_SOURCES)))?;
+        let new: Vec<Track> = chosen
+            .iter()
+            .map(|s| Track {
+                source: id,
+                stream: s.id,
+                kind: s.kind,
+                muted: off.contains(&s.id),
+                volume: 1.0,
+                clips: vec![Clip::new(at, 0, rec.stream_duration(s.id))],
+                name: None,
+                denoise: 0.0,
+                points: Vec::new(),
+                locked: false,
+                solo: false,
+                mono: false,
+            })
+            .collect();
+        let n = new.len();
+        self.tracks.splice(0..0, new);
+        // Its cameras but its first each in a corner of its own.
+        for (rank, (source, stream)) in other_camera_keys(&self.tracks).into_iter().enumerate() {
+            if source == id && !self.cameras.iter().any(|c| c.source == source && c.stream == stream) {
+                self.cameras.push(OtherCamera { source, stream, layout: other_camera_layout(rank) });
+            }
+        }
+        Ok((id, (0..n).collect()))
+    }
+
+    /// The tracks of recording `source` (0: the video's own) shown or heard for the streams in
+    /// `on`, the rest hidden or muted (not taken away: shown again from their headers). How many
+    /// there are.
+    pub fn show_streams(&mut self, source: u32, on: &[u8]) -> Result<usize, EditError> {
+        let mut n = 0;
+        for t in self.tracks.iter_mut().filter(|t| t.source == source) {
+            t.muted = !on.contains(&t.stream);
+            n += 1;
+        }
+        if n == 0 {
+            return Err(EditError::Invalid(format!("the video has no tracks of recording {source}")));
+        }
+        Ok(n)
+    }
+
+    /// The screen track whose picture the video shows at `t`: the top-most (the first in order)
+    /// that's shown and has a clip playing then.
+    pub fn screen_at(&self, t: u64) -> Option<usize> {
+        (0..self.tracks.len())
+            .find(|&i| self.tracks.get(i).is_some_and(|tr| tr.kind == StreamKind::Screen && !tr.muted) && self.clip_at(i, t).is_some())
+    }
+
+    /// The screen track the video is made on at `t`: [`Timeline::screen_at`], else (none playing
+    /// then) the video's own screen if it's shown, else any shown. None: there's no screen shown
+    /// (the camera is the picture).
+    pub fn shown_screen(&self, t: u64) -> Option<usize> {
+        let shown = |i: &usize| self.tracks.get(*i).is_some_and(|tr| tr.kind == StreamKind::Screen && !tr.muted);
+        self.screen_at(t).or_else(|| self.find(StreamKind::Screen).filter(shown)).or_else(|| (0..self.tracks.len()).find(shown))
+    }
+
+    /// The screen track playing at `t` (for following the pointer): [`Timeline::screen_at`], else
+    /// any screen track with a clip then, hidden or not.
+    pub fn screen_playing_at(&self, t: u64) -> Option<usize> {
+        self.screen_at(t).or_else(|| {
+            (0..self.tracks.len()).find(|&i| self.tracks.get(i).is_some_and(|tr| tr.kind == StreamKind::Screen) && self.clip_at(i, t).is_some())
+        })
+    }
+
+    /// The name of the recording a track plays from, for people: none for the video's own.
+    pub fn source_name(&self, source: u32) -> Option<String> {
+        (source != 0).then(|| self.sources.name(source).unwrap_or_else(|| "Another recording".to_string()))
     }
 
     /// What track `i` is called: the name the owner gave it, else what it is (Microphone), or,
-    /// with several of its kind, its device's name (else Microphone 2).
+    /// with several of its kind, its device's name (else Microphone 2). One of another recording
+    /// says which (`Screen · Take 2`). `rec` is the video's own recording.
     pub fn track_label(&self, i: usize, rec: &Recording) -> String {
         let Some(t) = self.tracks.get(i) else { return "Track".to_string() };
         if let Some(n) = &t.name {
             return n.clone();
         }
+        let base = self.label_in_source(t, rec);
+        match self.source_name(t.source) {
+            Some(name) => format!("{base} · {name}"),
+            None => base,
+        }
+    }
+
+    /// What a track is called among its own recording's.
+    fn label_in_source(&self, t: &Track, own: &Recording) -> String {
         let kind = t.kind.label();
-        let mut same: Vec<u8> = self.tracks.iter().filter(|o| o.kind == t.kind).map(|o| o.stream).collect();
+        let mine = |o: &&Track| o.source == t.source;
+        let mut same: Vec<u8> = self.tracks.iter().filter(mine).filter(|o| o.kind == t.kind).map(|o| o.stream).collect();
         if same.len() <= 1 {
             return kind.to_string();
         }
         same.sort_unstable();
-        let device = rec.stream(t.stream).and_then(|s| clean_name(&s.name));
-        let named_once = device
-            .as_ref()
-            .is_some_and(|d| self.tracks.iter().filter(|o| rec.stream(o.stream).and_then(|s| clean_name(&s.name)).as_ref() == Some(d)).count() == 1);
+        let rec = self.recording(own, t.source);
+        let device_of = |o: &Track| rec.and_then(|r| r.stream(o.stream)).and_then(|s| clean_name(&s.name));
+        let device = device_of(t);
+        let named_once = device.as_ref().is_some_and(|d| self.tracks.iter().filter(mine).filter(|o| device_of(o).as_ref() == Some(d)).count() == 1);
         match device {
             Some(d) if named_once => d,
             _ => format!("{kind} {}", same.iter().position(|s| *s == t.stream).unwrap_or(0) + 1),
         }
     }
 
-    /// The first camera's track: the camera recorded first (the lowest stream), whatever order
-    /// the tracks are in. Its place, its background and the camera full screen are `camera`'s.
+    /// The first camera's track: the camera recorded first (the lowest stream; of the video's own
+    /// recording before any other), whatever order the tracks are in. Its place, its background
+    /// and the camera full screen are `camera`'s.
     pub fn main_camera(&self) -> Option<usize> {
-        self.tracks.iter().enumerate().filter(|(_, t)| t.kind == StreamKind::Camera).min_by_key(|(_, t)| t.stream).map(|(i, _)| i)
+        self.tracks.iter().enumerate().filter(|(_, t)| t.kind == StreamKind::Camera).min_by_key(|(_, t)| (t.source, t.stream)).map(|(i, _)| i)
+    }
+
+    /// Whether camera track `i` is the first of its recording's: it sits where `camera` says (as
+    /// the first camera does), its background taken away as that says.
+    pub fn is_lead_camera(&self, i: usize) -> bool {
+        let Some(t) = self.tracks.get(i).filter(|t| t.kind == StreamKind::Camera) else { return false };
+        !self.tracks.iter().any(|o| o.kind == StreamKind::Camera && o.source == t.source && o.stream < t.stream)
     }
 
     /// The camera tracks in the order they're drawn: the first camera's, then the others as they
-    /// were recorded (the later on top).
+    /// were recorded (the later on top); another recording's after the video's own, the one
+    /// added later on top.
     pub fn camera_tracks(&self) -> Vec<usize> {
-        let mut v: Vec<(u8, usize)> =
-            self.tracks.iter().enumerate().filter(|(_, t)| t.kind == StreamKind::Camera).map(|(i, t)| (t.stream, i)).collect();
+        let mut v: Vec<((u32, u8), usize)> =
+            self.tracks.iter().enumerate().filter(|(_, t)| t.kind == StreamKind::Camera).map(|(i, t)| ((t.source, t.stream), i)).collect();
         v.sort_unstable();
         v.into_iter().map(|(_, i)| i).collect()
     }
 
-    /// Where camera track `i` goes on the picture: the first camera's `camera`, another one's its
-    /// own place. None if it isn't a camera track.
+    /// Where camera track `i` goes on the picture: the first camera's (and the first of each other
+    /// recording's) `camera`, another one's its own place. None if it isn't a camera track.
     pub fn camera_layout(&self, i: usize) -> Option<CameraLayout> {
-        let stream = self.tracks.get(i).filter(|t| t.kind == StreamKind::Camera)?.stream;
-        if self.main_camera() == Some(i) {
+        let t = self.tracks.get(i).filter(|t| t.kind == StreamKind::Camera)?;
+        let key = (t.source, t.stream);
+        if self.is_lead_camera(i) {
             return Some(self.camera);
         }
-        let rank = other_camera_streams(&self.tracks).iter().position(|s| *s == stream).unwrap_or(0);
-        Some(self.cameras.iter().find(|c| c.stream == stream).map_or_else(|| other_camera_layout(rank), |c| c.layout))
+        let rank = other_camera_keys(&self.tracks).iter().position(|k| *k == key).unwrap_or(0);
+        Some(self.cameras.iter().find(|c| (c.source, c.stream) == key).map_or_else(|| other_camera_layout(rank), |c| c.layout))
     }
 
     /// The place of camera track `track` to change (none: the first camera's).
@@ -1149,15 +1363,15 @@ impl Timeline {
         if t.kind != StreamKind::Camera {
             return Err(EditError::Invalid(format!("track {i} isn't a camera")));
         }
-        let stream = t.stream;
-        if self.main_camera() == Some(i) {
+        let (source, stream) = (t.source, t.stream);
+        if self.is_lead_camera(i) {
             return Ok(&mut self.camera);
         }
-        if !self.cameras.iter().any(|c| c.stream == stream) {
+        if !self.cameras.iter().any(|c| c.source == source && c.stream == stream) {
             let layout = self.camera_layout(i).unwrap_or_default();
-            self.cameras.push(OtherCamera { stream, layout });
+            self.cameras.push(OtherCamera { source, stream, layout });
         }
-        self.cameras.iter_mut().find(|c| c.stream == stream).map(|c| &mut c.layout).ok_or(EditError::NoTrack(i))
+        self.cameras.iter_mut().find(|c| c.source == source && c.stream == stream).map(|c| &mut c.layout).ok_or(EditError::NoTrack(i))
     }
 
     /// Where in its recording track `i` is at timeline time `t`, if a clip is playing then.
@@ -2243,6 +2457,7 @@ mod tests {
 
     fn two_tracks() -> Timeline {
         let full = |stream, kind| Track {
+            source: 0,
             stream,
             kind,
             muted: false,
@@ -2273,6 +2488,7 @@ mod tests {
             pointer_paths: Vec::new(),
             camera_full: Vec::new(),
             cameras: Vec::new(),
+            sources: Default::default(),
         }
     }
 
@@ -2931,7 +3147,7 @@ mod tests {
         let bad =
             CameraLayout { size: f32::NAN, at: Some([9.0, f32::INFINITY]), remove: crate::keyer::Remove::Background, ..CameraLayout::default() };
         let mut junk = t.clone();
-        junk.cameras = vec![OtherCamera { stream: 7, layout: bad }, OtherCamera { stream: 42, layout: bad }];
+        junk.cameras = vec![OtherCamera { source: 0, stream: 7, layout: bad }, OtherCamera { source: 0, stream: 42, layout: bad }];
         let fixed = junk.checked(&rec);
         let seven = fixed.camera_layout(i).unwrap();
         assert_eq!((seven.size, seven.at, seven.remove), (0.22, None, crate::keyer::Remove::Nothing));

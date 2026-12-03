@@ -100,8 +100,12 @@ fn brought_back(args: &[String], minimized: bool, standby: bool) -> bool {
 /// Whether what's handed over (`args`) is a recording fresh from the capture service, which then
 /// follows the pointer by itself (when Settings, Recording says so). A recording the owner opens
 /// is left as it was.
+/// Record More's recording, added to a video, follows over its own stretch once it's added
+/// instead (see `VideoView::add_new_recordings`).
 fn follows_the_pointer(args: &[String]) -> bool {
-    args.iter().any(|a| a == launch::FROM_CAPTURE) && args.iter().any(|a| !a.starts_with("--") && a.to_ascii_lowercase().ends_with(".sgvideo"))
+    args.iter().any(|a| a == launch::FROM_CAPTURE)
+        && launch::add_to_of(args).is_none()
+        && args.iter().any(|a| !a.starts_with("--") && a.to_ascii_lowercase().ends_with(".sgvideo"))
 }
 
 /// Whether the window opens again what it last had open as it comes to the owner with `args`:
@@ -339,8 +343,15 @@ impl eframe::App for App {
             let was_ready = std::mem::take(&mut self.standby);
             self.aside = Aside::default();
             let t = std::time::Instant::now();
-            for a in args.iter().filter(|a| !a.starts_with("--")) {
-                self.editor.open_path(ctx, a);
+            // Record More's recording, for the video that asked: added to it (opened first if it
+            // isn't open). Anything else handed over is opened.
+            match launch::added_to(&args) {
+                (Some(video), files) => self.editor.add_recordings_to(ctx, &video, &files),
+                (None, files) => {
+                    for a in &files {
+                        self.editor.open_path(ctx, a);
+                    }
+                }
             }
             if args.iter().any(|a| a == launch::CAPTIONS_COMING) {
                 self.editor.expect_captions(ctx.input(|i| i.time));
@@ -483,9 +494,16 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     // Paths as the file manager gave them, made whole before they are handed to another copy.
-    let files: Vec<String> =
-        args.iter().filter(|a| !a.starts_with("--")).map(|a| std::fs::canonicalize(a).map(|p| simplify(&p)).unwrap_or_else(|_| a.clone())).collect();
-    let guard = match instance::start(instance_name, &files) {
+    // Record More's recording comes for the video that asked (`--add-to <video>`).
+    let whole = |a: &String| std::fs::canonicalize(a).map(|p| simplify(&p)).unwrap_or_else(|_| a.clone());
+    let (add_to, handed) = launch::added_to(&args);
+    let add_to = add_to.as_ref().map(whole);
+    let files: Vec<String> = handed.iter().map(whole).collect();
+    let to_hand: Vec<String> = match &add_to {
+        Some(v) => [launch::ADD_TO.to_string(), v.clone()].into_iter().chain(files.iter().cloned()).collect(),
+        None => files.clone(),
+    };
+    let guard = match instance::start(instance_name, &to_hand) {
         instance::Start::First(g) => g,
         instance::Start::Handed => return std::process::ExitCode::SUCCESS,
         instance::Start::Unreachable(e) => {
@@ -546,8 +564,13 @@ fn main() -> std::process::ExitCode {
             let wake = ctx.clone();
             guard.set_waker(Box::new(move || wake.request_repaint()));
             watch_the_service(ctx.clone());
-            for f in &files {
-                editor.open_path(&ctx, f);
+            match &add_to {
+                Some(video) => editor.add_recordings_to(&ctx, video, &files),
+                None => {
+                    for f in &files {
+                        editor.open_path(&ctx, f);
+                    }
+                }
             }
             // Started with nothing to open: what it last had open, once the window is up (and
             // what there is to start with offered, if there's none).
@@ -689,6 +712,8 @@ mod tests {
         assert!(!follows_the_pointer(&s(&["C:/v/Recording.sgvideo"])), "opened by the owner");
         assert!(!follows_the_pointer(&launch::capture_args(&s(&["shot.png"]))), "a picture");
         assert!(!follows_the_pointer(&launch::capture_args(&[])));
+        // Record More's, for a video being edited: it follows over its own stretch once it's added.
+        assert!(!follows_the_pointer(&launch::capture_args(&s(&[launch::ADD_TO, "C:/v/Week.sgvideo", "C:/v/Recording 2.sgvideo"]))));
     }
 
     #[test]

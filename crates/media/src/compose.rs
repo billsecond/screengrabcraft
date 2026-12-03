@@ -27,21 +27,27 @@ pub fn to_us(samples: u64) -> u64 {
     samples.saturating_mul(125) / 6
 }
 
+/// A track of one of the video's recordings: which recording (0: its own), which track of it.
+type TrackKey = (u32, u8);
+
 /// Builds the edited video's pictures, one moment at a time. Playing forward is cheap: only
 /// what changed since the last picture is read.
 pub struct Composer {
+    /// The video's own recording (the others are the timeline's, see
+    /// [`crate::timeline::Timeline::sources`]).
     rec: Arc<Recording>,
-    screen: Option<(usize, ScreenDecoder)>,
-    /// The screen's other clip while a transition turns one into the other (decoded on its own,
+    /// Each screen's pictures as they're built, by its recording and track.
+    screens: std::collections::BTreeMap<TrackKey, ScreenDecoder>,
+    /// A screen's other clip while a transition turns one into the other (decoded on its own,
     /// so the one playing goes on forward).
-    screen_other: Option<ScreenDecoder>,
-    /// The screen decoded on its own again for the moments frozen regions hold (so the one
+    screen_other: std::collections::BTreeMap<TrackKey, ScreenDecoder>,
+    /// A screen decoded on its own again for the moments frozen regions hold (so the one
     /// playing goes on forward), and the pictures of the last few such moments.
-    screen_held: Option<ScreenDecoder>,
-    held: Vec<(u64, Raster)>,
+    screen_held: std::collections::BTreeMap<TrackKey, ScreenDecoder>,
+    held: Vec<(TrackKey, u64, Raster)>,
     /// Each camera's last picture decoded, and which it was (and the other clip's, in a
-    /// transition), by its stream.
-    camera_frames: std::collections::BTreeMap<(u8, bool), (usize, Raster)>,
+    /// transition), by its recording and stream.
+    camera_frames: std::collections::BTreeMap<(TrackKey, bool), (usize, Raster)>,
     /// Captions drawn on the picture (in timeline time), if any.
     captions: Option<Arc<Vec<Cue>>>,
     /// The media bin's pictures, for the layers' items.
@@ -63,17 +69,15 @@ pub struct Composer {
 }
 
 impl Composer {
-    /// `width × height` is the video's size (the screen's, or smaller).
-    pub fn new(rec: Arc<Recording>, timeline: &Timeline, width: u32, height: u32) -> Composer {
-        let screen = timeline.find(StreamKind::Screen).and_then(|i| timeline.tracks.get(i).map(|t| (i, ScreenDecoder::new(t.stream))));
-        let screen_other = screen.as_ref().map(|(_, d)| ScreenDecoder::new(d.stream()));
-        let screen_held = screen.as_ref().map(|(_, d)| ScreenDecoder::new(d.stream()));
+    /// `width × height` is the video's size (the screen's, or smaller). The timeline's other
+    /// recordings are found in the timeline each picture is made with.
+    pub fn new(rec: Arc<Recording>, _timeline: &Timeline, width: u32, height: u32) -> Composer {
         Composer {
             rec,
-            screen,
-            screen_held,
+            screens: Default::default(),
+            screen_held: Default::default(),
             held: Vec::new(),
-            screen_other,
+            screen_other: Default::default(),
             camera_frames: Default::default(),
             captions: None,
             media: Arc::new(crate::layer_draw::NoMedia),
@@ -101,12 +105,16 @@ impl Composer {
         let empty = if self.see_through { screengrabcraft_model::Color::TRANSPARENT } else { screengrabcraft_model::Color::BLACK };
         let black = || Raster::filled(w, h, empty).unwrap_or_else(|_| Raster::single(empty));
         let shown = |i: usize| timeline.tracks.get(i).is_some_and(|tr| !tr.muted);
-        let screen_shown = self.screen.as_ref().is_some_and(|(i, _)| shown(*i));
+        // The screen shown: the top-most playing then, from its recording (one not read is black).
+        let screen = timeline.shown_screen(t);
+        let screen_key: Option<TrackKey> = screen.and_then(|i| timeline.tracks.get(i)).map(|tr| (tr.source, tr.stream));
+        let screen_rec = screen_key.and_then(|(s, _)| timeline.recording_arc(&self.rec, s));
+        let screen_shown = screen.is_some();
         // The look of the clips playing (their colours, their crops).
         let look_of = |i: usize| -> crate::timeline::ClipLook {
             timeline.clip_at(i, t).and_then(|k| timeline.tracks.get(i)?.clips.get(k)).map(|c| c.look).unwrap_or_default()
         };
-        let screen_look = self.screen.as_ref().map(|(i, _)| look_of(*i)).unwrap_or_default();
+        let screen_look = screen.map(look_of).unwrap_or_default();
         // The part of the screen shown: what its clip's crop leaves, and of that a zoom's (unless
         // zooms are left out, one being placed).
         let zoom = if self.zoom { crate::zoom::view_at(timeline, t) } else { crate::zoom::View::WHOLE };
@@ -134,28 +142,30 @@ impl Composer {
             }
         };
         // The regions frozen now: each the part of the screen it holds, as it was at its start.
-        let frozen = if screen_shown { self.frozen(timeline, t) } else { Vec::new() };
-        let mut out = match &mut self.screen {
-            Some((i, dec)) if screen_shown => {
+        let frozen = if screen_shown { self.frozen(timeline, t, screen, screen_key, screen_rec.as_ref()) } else { Vec::new() };
+        let mut out = match (screen, screen_key, &screen_rec) {
+            (Some(i), Some(key), Some(rec)) => {
+                let dec = self.screens.entry(key).or_insert_with(|| ScreenDecoder::new(key.1));
                 let pic = timeline
-                    .source_time(*i, t)
-                    .and_then(|src| dec.frame_at(&self.rec, src))
+                    .source_time(i, t)
+                    .and_then(|src| dec.frame_at(rec, src))
                     .map(|p| hold_regions(p, &frozen))
                     .and_then(fit)
                     .unwrap_or_else(black);
                 // In a transition between two of its clips, the other one's picture with it: the
                 // one going before the cut, the one coming after it.
-                match (timeline.blend_at(*i, t), &mut self.screen_other) {
-                    (Some(b), Some(other)) => {
+                match timeline.blend_at(i, t) {
+                    Some(b) => {
+                        let other = self.screen_other.entry(key).or_insert_with(|| ScreenDecoder::new(key.1));
                         let coming_plays = t >= b.cut;
                         let src = if coming_plays { b.going } else { b.coming };
-                        match other.frame_at(&self.rec, src).and_then(fit) {
+                        match other.frame_at(rec, src).and_then(fit) {
                             Some(o) if coming_plays => blend_pictures(&o, &pic, b.kind, b.p),
                             Some(o) => blend_pictures(&pic, &o, b.kind, b.p),
                             None => pic,
                         }
                     }
-                    _ => pic,
+                    None => pic,
                 }
             }
             _ => black(),
@@ -164,18 +174,19 @@ impl Composer {
             adjust_colours(&mut out, screen_look);
         }
         // The mouse pointer on the screen, as it was then (larger, smoothed, its clicks ringed),
-        // zoomed with it.
+        // zoomed with it: the pointer of the recording whose screen shows, at its time. (Hidden
+        // and redrawn stretches are the video's own recording's.)
         if screen_shown
-            && let Some((i, dec)) = &self.screen
-            && let Some(src) = timeline.source_time(*i, t)
-            && !timeline.pointer_hidden_at(src)
-            && let Some(s) = self.rec.stream(dec.stream())
+            && let (Some(i), Some((source, stream)), Some(rec)) = (screen, screen_key, &screen_rec)
+            && let Some(src) = timeline.source_time(i, t)
+            && !(source == 0 && timeline.pointer_hidden_at(src))
+            && let Some(s) = rec.stream(stream)
         {
             let (left, top, vw, _) = view.pixels(s.width, s.height);
             let f = w as f32 / vw.max(1.0);
             let instead = self.looks.iter().find(|(k, _)| *k == timeline.pointer.kind).map(|(_, s)| s);
-            let (paths, arrow) = (&timeline.pointer_paths, self.arrow.as_ref());
-            crate::pointer::draw_view(&mut out, &self.rec.pointer, timeline.pointer, src, (f, left, top), arrow, instead, paths);
+            let paths: &[crate::pointer::Path] = if source == 0 { &timeline.pointer_paths } else { &[] };
+            crate::pointer::draw_view(&mut out, &rec.pointer, timeline.pointer, src, (f, left, top), self.arrow.as_ref(), instead, paths);
         }
         // The screen framed: smaller on its background, rounded, a device round it (not while a
         // zoom is being placed: then the whole screen fills the picture, as its frame is drawn on it).
@@ -183,16 +194,18 @@ impl Composer {
             out = crate::frame::frame_screen(out, &timeline.frame);
         }
         // The cameras over it, the first one first. Without the screen the first camera shown
-        // fills the picture, the others over it in their places.
+        // fills the picture, the others over it in their places. The first camera of another
+        // recording sits where the first one does.
         let main = timeline.main_camera();
         let mut filled = screen_shown;
         for i in timeline.camera_tracks() {
-            let Some(stream) = timeline.tracks.get(i).filter(|_| shown(i)).map(|tr| tr.stream) else { continue };
+            let Some(key) = timeline.tracks.get(i).filter(|_| shown(i)).map(|tr| (tr.source, tr.stream)) else { continue };
+            let Some(crec) = timeline.recording_arc(&self.rec, key.0) else { continue };
             let Some(src) = timeline.source_time(i, t) else { continue };
-            let Some(cam) = self.camera_at(stream, src, false) else { continue };
-            let cam = self.camera_blended(timeline, i, t, stream, cam);
+            let Some(cam) = self.camera_at(&crec, key, src, false) else { continue };
+            let cam = self.camera_blended(timeline, &crec, i, t, key, cam);
             let cam = with_look(cam, look_of(i));
-            if main != Some(i) {
+            if !timeline.is_lead_camera(i) {
                 // Another camera: in its own place, as it is (mirrored if it's to be).
                 let layout = timeline.camera_layout(i).unwrap_or_default();
                 let cam = if layout.mirror { screengrabcraft_render::effects::flip(&cam, true).unwrap_or(cam) } else { cam };
@@ -209,14 +222,15 @@ impl Composer {
             // flipped with it, so it still lines up).
             let mirror = timeline.camera.mirror;
             let cam = if mirror { screengrabcraft_render::effects::flip(&cam, true).unwrap_or(cam) } else { cam };
-            let plate = self.rec.plate();
+            let plate = crec.plate();
             let plate = if mirror { plate.map(|p| Arc::new(p.flipped())) } else { plate };
             // A picture of the media bin behind the person, if that's what shows there.
             let picture = match timeline.camera.behind {
                 crate::timeline::Behind::Picture(id) if timeline.camera.remove != crate::keyer::Remove::Nothing => self.media.picture(id, 0),
                 _ => None,
             };
-            if screen_shown && timeline.camera_full_at(src) {
+            // (The camera full screen is the first camera's, in its own recording's time.)
+            if screen_shown && main == Some(i) && timeline.camera_full_at(src) {
                 // Swapped: the camera fills the picture, the screen in the camera's place (what's
                 // put behind the person shown there too, if anything is).
                 let screen = std::mem::replace(&mut out, black());
@@ -266,10 +280,18 @@ impl Composer {
     }
 
     /// The frozen regions showing at `t`: for each, where it goes on the screen's own picture (its
-    /// pixels) and what it holds there, the screen as it was at the region's start.
-    fn frozen(&mut self, timeline: &Timeline, t: u64) -> Vec<(u32, u32, Raster)> {
+    /// pixels) and what it holds there, the screen shown (track `screen`, `key` of recording
+    /// `rec`) as it was at the region's start.
+    fn frozen(
+        &mut self,
+        timeline: &Timeline,
+        t: u64,
+        screen: Option<usize>,
+        key: Option<TrackKey>,
+        rec: Option<&Arc<Recording>>,
+    ) -> Vec<(u32, u32, Raster)> {
         use crate::layers::{LayerKind, What};
-        let Some(i) = self.screen.as_ref().map(|(i, _)| *i) else { return Vec::new() };
+        let (Some(i), Some(key), Some(rec)) = (screen, key, rec) else { return Vec::new() };
         let regions: Vec<(u64, screengrabcraft_model::Rect)> = timeline
             .layers
             .iter()
@@ -284,15 +306,16 @@ impl Composer {
         let mut out = Vec::new();
         for (at, r) in regions {
             let Some(src) = timeline.source_time(i, at) else { continue };
-            if !self.held.iter().any(|(k, _)| *k == src) {
-                let Some(pic) = self.screen_held.as_mut().and_then(|d| d.frame_at(&self.rec, src)) else { continue };
+            if !self.held.iter().any(|(k, s, _)| *k == key && *s == src) {
+                let dec = self.screen_held.entry(key).or_insert_with(|| ScreenDecoder::new(key.1));
+                let Some(pic) = dec.frame_at(rec, src) else { continue };
                 // A few moments kept: regions held from different moments showing together.
                 if self.held.len() >= 3 {
                     self.held.remove(0);
                 }
-                self.held.push((src, pic));
+                self.held.push((key, src, pic));
             }
-            let Some((_, pic)) = self.held.iter().find(|(k, _)| *k == src) else { continue };
+            let Some((_, _, pic)) = self.held.iter().find(|(k, s, _)| *k == key && *s == src) else { continue };
             let (pw, ph) = (pic.width() as f32, pic.height() as f32);
             let (x, y) = ((r.x * pw).floor().max(0.0) as u32, (r.y * ph).floor().max(0.0) as u32);
             let (w, h) = ((r.w * pw).ceil().max(1.0) as u32, (r.h * ph).ceil().max(1.0) as u32);
@@ -305,32 +328,32 @@ impl Composer {
 
     /// Camera track `i`'s picture `cam` at `t`, in a transition between two of its clips the other
     /// one's picture blended in.
-    fn camera_blended(&mut self, timeline: &Timeline, i: usize, t: u64, stream: u8, cam: Raster) -> Raster {
+    fn camera_blended(&mut self, timeline: &Timeline, rec: &Recording, i: usize, t: u64, key: TrackKey, cam: Raster) -> Raster {
         let Some(b) = timeline.blend_at(i, t) else { return cam };
         let coming_plays = t >= b.cut;
-        match self.camera_at(stream, if coming_plays { b.going } else { b.coming }, true) {
+        match self.camera_at(rec, key, if coming_plays { b.going } else { b.coming }, true) {
             Some(o) if coming_plays => blend_pictures(&o, &cam, b.kind, b.p),
             Some(o) => blend_pictures(&cam, &o, b.kind, b.p),
             None => cam,
         }
     }
 
-    /// A camera's picture at `src`: the last one up to then, unless the camera had stopped
-    /// sending (none for over two seconds), when there's none.
-    fn camera_at(&mut self, stream: u8, src: u64, other: bool) -> Option<Raster> {
-        let frames: &[FrameEntry] = self.rec.frames(stream);
+    /// A camera's picture at `src` (track `key`, of recording `rec`): the last one up to then,
+    /// unless the camera had stopped sending (none for over two seconds), when there's none.
+    fn camera_at(&mut self, rec: &Recording, key: TrackKey, src: u64, other: bool) -> Option<Raster> {
+        let frames: &[FrameEntry] = rec.frames(key.1);
         let i = frames.partition_point(|f| f.pts <= src).checked_sub(1)?;
         if frames.get(i).is_some_and(|f| src.saturating_sub(f.pts) > CAMERA_STALE_US) {
             return None;
         }
-        if let Some((at, pic)) = self.camera_frames.get(&(stream, other))
+        if let Some((at, pic)) = self.camera_frames.get(&(key, other))
             && *at == i
         {
             return Some(pic.clone());
         }
-        let jpeg = self.rec.jpeg(frames.get(i)?).ok()?;
+        let jpeg = rec.jpeg(frames.get(i)?).ok()?;
         let pic = screengrabcraft_render::decode(&jpeg).ok()?;
-        self.camera_frames.insert((stream, other), (i, pic.clone()));
+        self.camera_frames.insert((key, other), (i, pic.clone()));
         Some(pic)
     }
 }
@@ -988,7 +1011,7 @@ pub fn average(pics: &[Raster]) -> Option<Raster> {
 /// crop, and with `zoom` (as the picture is shown) a zoom and the screen's frame.
 pub fn screen_point(timeline: &Timeline, (sw, sh): (u32, u32), t: u64, (x, y): (f32, f32), (w, h): (f32, f32), zoom: bool) -> (f32, f32) {
     let look = timeline
-        .find(StreamKind::Screen)
+        .shown_screen(t)
         .and_then(|i| timeline.clip_at(i, t).and_then(|k| timeline.tracks.get(i)?.clips.get(k)))
         .map(|c| c.look)
         .unwrap_or_default();
@@ -1040,14 +1063,15 @@ pub fn adjust_colours(pic: &mut Raster, look: crate::timeline::ClipLook) {
 }
 
 /// The edited sound: `count` stereo samples from timeline sample `first`, every track that
-/// isn't muted mixed at its volume. Interleaved, -1 to 1. (The layers' media have no sound
-/// here: see [`mix_with`].)
+/// isn't muted mixed at its volume, each from its own recording (`rec` the video's own; one of
+/// the timeline's others not read is silent). Interleaved, -1 to 1. (The layers' media have no
+/// sound here: see [`mix_with`].)
 pub fn mix(rec: &Recording, timeline: &Timeline, first: u64, count: usize) -> Vec<f32> {
     mix_with(rec, timeline, &crate::layer_draw::NoMedia, first, count)
 }
 
 /// [`mix`], with the sound of the layers' media from `media`.
-pub fn mix_with(rec: &Recording, timeline: &Timeline, media: &dyn crate::layer_draw::MediaStore, first: u64, count: usize) -> Vec<f32> {
+pub fn mix_with(own: &Recording, timeline: &Timeline, media: &dyn crate::layer_draw::MediaStore, first: u64, count: usize) -> Vec<f32> {
     let mut out = vec![0f32; count * 2];
     // The voice (when the rest is lowered under it) apart from the rest: the layers' media, the
     // computer's sound.
@@ -1062,6 +1086,8 @@ pub fn mix_with(rec: &Recording, timeline: &Timeline, media: &dyn crate::layer_d
         if !timeline.heard(ti) || t.kind.is_video() || t.volume <= 0.0 {
             continue;
         }
+        // Its own recording's sound (one missing is silent).
+        let Some(rec) = timeline.recording(own, t.source) else { continue };
         let into = if voice.is_empty() || voice.contains(&ti) { &mut out } else { &mut rest };
         let shaped = !t.points.is_empty();
         let stereo = rec.stream(t.stream).is_some_and(|s| s.channels >= 2);
@@ -1156,7 +1182,7 @@ pub fn mix_with(rec: &Recording, timeline: &Timeline, media: &dyn crate::layer_d
         }
     }
     // The rest lowered while the voice is heard.
-    let duck = (!voice.is_empty()).then(|| duck_levels(rec, timeline, &voice, first, count));
+    let duck = (!voice.is_empty()).then(|| duck_levels(own, timeline, &voice, first, count));
     for (k, pair) in rest.as_chunks::<2>().0.iter().enumerate() {
         let g = duck.as_ref().and_then(|d| d.get(k)).copied().unwrap_or(1.0);
         if let Some(o) = out.get_mut(k * 2..k * 2 + 2) {
@@ -1164,7 +1190,7 @@ pub fn mix_with(rec: &Recording, timeline: &Timeline, media: &dyn crate::layer_d
             o[1] += pair[1] * g;
         }
     }
-    mix_clicks(&mut out, rec, timeline, first, count);
+    mix_clicks(&mut out, own, timeline, first, count);
     for s in &mut out {
         *s = s.clamp(-1.0, 1.0);
     }
@@ -1286,9 +1312,10 @@ const VOICE_LOUD: f32 = 0.02;
 /// How loud the rest is at each of `count` samples from timeline sample `first` (1 as it is, down
 /// to the ducking's level while any of the tracks `voices` is heard). The same whatever stretch is
 /// asked for: it's worked out on steps fixed on the timeline.
-fn duck_levels(rec: &Recording, timeline: &Timeline, voices: &[usize], first: u64, count: usize) -> Vec<f32> {
+fn duck_levels(own: &Recording, timeline: &Timeline, voices: &[usize], first: u64, count: usize) -> Vec<f32> {
     let level = timeline.ducking.level.clamp(0.0, 1.0);
-    let voices: Vec<(usize, u8)> = voices.iter().filter_map(|&v| timeline.tracks.get(v).map(|t| (v, t.stream))).collect();
+    let voices: Vec<(usize, &Recording, u8)> =
+        voices.iter().filter_map(|&v| timeline.tracks.get(v).and_then(|t| Some((v, timeline.recording(own, t.source)?, t.stream)))).collect();
     if voices.is_empty() {
         return vec![1.0; count];
     }
@@ -1296,7 +1323,7 @@ fn duck_levels(rec: &Recording, timeline: &Timeline, voices: &[usize], first: u6
     let g1 = first.saturating_add(count as u64) / DUCK_STEP + DUCK_ATTACK + 2;
     let heard: Vec<bool> = (g0..=g1)
         .map(|g| {
-            voices.iter().any(|&(voice, stream)| {
+            voices.iter().any(|&(voice, rec, stream)| {
                 let Some(src) = timeline.source_time(voice, to_us(g * DUCK_STEP)) else { return false };
                 let pcm = rec.sound(stream, to_samples(src).saturating_sub(DUCK_STEP / 2), DUCK_STEP as usize);
                 let ms = pcm.iter().map(|v| (f32::from(*v) / 32768.0).powi(2)).sum::<f32>() / pcm.len().max(1) as f32;
@@ -1333,10 +1360,11 @@ fn duck_levels(rec: &Recording, timeline: &Timeline, voices: &[usize], first: u6
 /// How loud what track `track` plays is (dB of the full scale, the root of its mean square over
 /// stretches of 0.4 s, near-silent ones left out), before its volume: none for a picture track or
 /// one with nothing heard. At most a few hundred stretches are listened to, spread over it.
-pub fn loudness(rec: &Recording, timeline: &Timeline, track: usize) -> Option<f32> {
+pub fn loudness(own: &Recording, timeline: &Timeline, track: usize) -> Option<f32> {
     const BLOCK: u64 = 19_200;
     const MOST: u64 = 600;
     let t = timeline.tracks.get(track).filter(|t| !t.kind.is_video())?;
+    let rec = timeline.recording(own, t.source)?;
     // The stretches of the recording it plays, in samples.
     let spans: Vec<(u64, u64)> = t.clips.iter().map(|c| (to_samples(c.from), to_samples(c.from.saturating_add(c.source_len())))).collect();
     let total: u64 = spans.iter().map(|(a, b)| b.saturating_sub(*a) / BLOCK).sum();
@@ -1370,40 +1398,50 @@ fn cross_rise(x: f32) -> f32 {
     (x.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin()
 }
 
-/// The pointer's clicks heard (when its look says so), where the screen's clips play them: each
-/// click of the recording that a clip plays is heard where it is on the timeline.
-fn mix_clicks(out: &mut [f32], rec: &Recording, timeline: &Timeline, first: u64, count: usize) {
+/// The pointer's clicks heard (when its look says so), where the screens' clips play them: each
+/// click of a recording that a clip of its screen plays is heard where it is on the timeline
+/// (with several screens, while that one is the one shown).
+fn mix_clicks(out: &mut [f32], own: &Recording, timeline: &Timeline, first: u64, count: usize) {
     let look = timeline.pointer;
-    if !look.show || !look.click_sound || rec.pointer.clicks().is_empty() {
+    if !look.show || !look.click_sound {
         return;
     }
-    let Some(track) = timeline.find(StreamKind::Screen).and_then(|i| timeline.tracks.get(i)).filter(|t| !t.muted) else { return };
-    let clicks = rec.pointer.clicks();
+    let screens: Vec<usize> = (0..timeline.tracks.len()).filter(|&i| timeline.tracks.get(i).is_some_and(|t| t.kind == StreamKind::Screen)).collect();
+    let several = screens.len() > 1;
     let end = first.saturating_add(count as u64);
     let len = crate::pointer::CLICK_SOUND_LEN as u64;
-    for c in &track.clips {
-        // The clicks this clip plays, if it plays near the samples asked for.
-        let (at, clip_end) = (to_samples(c.at), to_samples(c.end()));
-        if clip_end.saturating_add(len) <= first || at >= end {
+    for ti in screens {
+        let Some(track) = timeline.tracks.get(ti).filter(|t| !t.muted) else { continue };
+        let Some(rec) = timeline.recording(own, track.source) else { continue };
+        let clicks = rec.pointer.clicks();
+        if clicks.is_empty() {
             continue;
         }
-        let (src_a, src_b) = (c.from, c.from.saturating_add(c.source_len()));
-        let from = clicks.partition_point(|k| k.t < src_a);
-        for k in clicks.iter().skip(from).take_while(|k| k.t < src_b).take(10_000) {
-            let Some(at) = c.time_of(k.t) else { continue };
-            if timeline.pointer_hidden_at(k.t) {
+        let own_screen = track.source == 0;
+        for c in &track.clips {
+            // The clicks this clip plays, if it plays near the samples asked for.
+            let (at, clip_end) = (to_samples(c.at), to_samples(c.end()));
+            if clip_end.saturating_add(len) <= first || at >= end {
                 continue;
             }
-            let start = to_samples(at);
-            if start >= end || start.saturating_add(len) <= first {
-                continue;
-            }
-            for s in start.max(first)..start.saturating_add(len).min(end) {
-                let v = crate::pointer::click_sound((s - start) as usize);
-                let i = (s - first) as usize * 2;
-                if let Some(o) = out.get_mut(i..i + 2) {
-                    o[0] += v;
-                    o[1] += v;
+            let (src_a, src_b) = (c.from, c.from.saturating_add(c.source_len()));
+            let from = clicks.partition_point(|k| k.t < src_a);
+            for k in clicks.iter().skip(from).take_while(|k| k.t < src_b).take(10_000) {
+                let Some(at) = c.time_of(k.t) else { continue };
+                if (own_screen && timeline.pointer_hidden_at(k.t)) || (several && timeline.screen_at(at) != Some(ti)) {
+                    continue;
+                }
+                let start = to_samples(at);
+                if start >= end || start.saturating_add(len) <= first {
+                    continue;
+                }
+                for s in start.max(first)..start.saturating_add(len).min(end) {
+                    let v = crate::pointer::click_sound((s - start) as usize);
+                    let i = (s - first) as usize * 2;
+                    if let Some(o) = out.get_mut(i..i + 2) {
+                        o[0] += v;
+                        o[1] += v;
+                    }
                 }
             }
         }
@@ -1416,7 +1454,7 @@ mod tests {
 
     use super::*;
     use crate::recording::{Header, RecordingWriter, StreamInfo};
-    use crate::timeline::VolumePoint;
+    use crate::timeline::{Clip, VolumePoint};
 
     fn rec() -> Arc<Recording> {
         let streams = vec![
@@ -2541,5 +2579,236 @@ mod tests {
         assert_eq!(voice_tracks(&tl).len(), 1);
         let back = mix(&r, &tl, to_samples(1_600_000), 1);
         assert!((back[0] - 3000.0 / 32768.0).abs() < 1e-3, "{back:?}");
+    }
+
+    // ---- several recordings in one video ----
+
+    /// A made-up take: `secs` of a screen of one colour (its red going up a tenth at a time, so
+    /// where it is shows), a microphone humming at `level`, a camera of `cam`; the pointer at
+    /// `(x, 20)` all along, clicking at 1 s.
+    pub(crate) fn take(secs: u64, screen: Color, level: i16, cam: Color, x: f32) -> Arc<Recording> {
+        use crate::pointer::{LEFT, SHOWING, Sample, Shape};
+        let streams = vec![
+            StreamInfo { id: 0, kind: StreamKind::Screen, name: String::new(), width: 64, height: 48, channels: 0 },
+            StreamInfo { id: 1, kind: StreamKind::Microphone, name: "Headset".into(), width: 0, height: 0, channels: 1 },
+            StreamInfo { id: 3, kind: StreamKind::Camera, name: "Webcam".into(), width: 32, height: 24, channels: 0 },
+        ];
+        let mut w = RecordingWriter::new(Vec::new(), &Header { version: 1, created: String::new(), fps: 10, streams }).unwrap();
+        w.pointer_shape(&Shape { id: 1, hot: (0, 0), nominal: 4, pic: Raster::filled(4, 4, Color::rgb(0, 250, 0)).unwrap() }).unwrap();
+        let jpeg = screengrabcraft_render::encode(&Raster::filled(32, 24, cam).unwrap(), screengrabcraft_model::ImageFormat::Jpeg, 95).unwrap();
+        for t in 0..secs * 10 {
+            let c = Color::rgb(screen.r.saturating_add(t as u8), screen.g, screen.b);
+            w.video_frame(0, t * 100_000, &Raster::filled(64, 48, c).unwrap()).unwrap();
+            w.audio(1, t * 4800, &[level; 4800]).unwrap();
+            w.jpeg_frame(3, t * 100_000, &jpeg).unwrap();
+            let flags = SHOWING | if t == 10 { LEFT } else { 0 };
+            w.pointer(&Sample { t: t * 100_000, x, y: 20.0, flags, shape: 1 }).unwrap();
+        }
+        Arc::new(Recording::open(Box::new(w.finish(secs * 1_000_000).unwrap())).unwrap())
+    }
+
+    /// The first take (2 s, red, its hum at 1000) with a second (3 s, blue, its hum at -3000)
+    /// added after it.
+    pub(crate) fn two_takes() -> (Arc<Recording>, Arc<Recording>, Timeline) {
+        let first = take(2, Color::rgb(100, 0, 0), 1000, Color::rgb(250, 250, 0), 10.0);
+        let second = take(3, Color::rgb(0, 0, 200), -3000, Color::rgb(0, 250, 250), 50.0);
+        let mut tl = Timeline::new(&first);
+        // (No rings round the clicks: they'd be on the pictures looked at.)
+        tl.pointer.clicks = false;
+        let end = tl.length();
+        let (id, made) = tl.add_recording("C:/Captures/Take 2.sgvideo", second.clone(), end, None, &[]).unwrap();
+        assert_eq!((id, made.len()), (1, 3));
+        (first, second, tl)
+    }
+
+    /// The colour in the middle of a picture.
+    fn middle(pic: &Raster) -> Color {
+        pic.pixel(pic.width() / 2, pic.height() / 2).unwrap()
+    }
+
+    #[test]
+    fn a_recording_added_at_the_end_plays_its_pictures_and_sound_after_the_first() {
+        let (first, _, tl) = two_takes();
+        assert_eq!(tl.length(), 5_000_000, "both, one after the other");
+        // Its tracks above the first's: its screen, its microphone, its camera; each one clip.
+        assert_eq!(tl.tracks.iter().map(|t| (t.source, t.stream)).collect::<Vec<_>>()[..3], [(1, 0), (1, 1), (1, 3)]);
+        assert!(tl.tracks[..3].iter().all(|t| t.clips == vec![Clip::new(2_000_000, 0, 3_000_000)]));
+        let mut c = Composer::new(first.clone(), &tl, 64, 48);
+        // The first take's screen for its two seconds (its red 1.5 s in), then the second's (blue,
+        // its own 0.5 s in).
+        let a = middle(&c.frame(&tl, 1_500_000));
+        assert!(a.r >= 110 && a.b < 30, "{a:?}");
+        let b = middle(&c.frame(&tl, 2_500_000));
+        assert!(b.b > 150 && b.r <= 10, "{b:?}");
+        assert_eq!(b.r, 5, "its own time: half a second in");
+        // Each camera in the corner in its turn.
+        let corner = |pic: &Raster| pic.pixel(55, 42).unwrap();
+        assert!(corner(&c.frame(&tl, 1_000_000)).g > 200 && corner(&c.frame(&tl, 1_000_000)).b < 60);
+        assert!(corner(&c.frame(&tl, 3_000_000)).b > 200);
+        // The sound: each take's hum while it plays.
+        let at = |us: u64| mix(&first, &tl, to_samples(us), 1)[0];
+        assert!((at(1_000_000) - 1000.0 / 32768.0).abs() < 1e-4, "{}", at(1_000_000));
+        assert!((at(3_000_000) + 3000.0 / 32768.0).abs() < 1e-4, "{}", at(3_000_000));
+        assert!(at(5_100_000).abs() < 1e-6, "silence after both");
+        // The pointer of the screen shown, where it was in its own recording.
+        let mut tl = tl;
+        tl.pointer.smooth = 0.0;
+        tl.pointer.clicks = false;
+        let green = |pic: &Raster| pic.pixels().chunks(4).position(|p| p[1] > 200 && p[0] < 80 && p[2] < 80).map(|i| i % 64);
+        let (one, two) = (green(&c.frame(&tl, 1_200_000)).unwrap(), green(&c.frame(&tl, 3_200_000)).unwrap());
+        assert!((10..=12).contains(&one) && (50..=52).contains(&two), "{one} {two}");
+        // The second's screen hidden: black there (the first ends), its camera still on.
+        tl.set_muted(0, true).unwrap();
+        let hid = c.frame(&tl, 2_500_000);
+        assert_eq!(middle(&hid), Color::BLACK);
+    }
+
+    #[test]
+    fn where_both_play_the_one_added_later_is_on_top_and_hiding_it_shows_the_other() {
+        let first = take(2, Color::rgb(100, 0, 0), 1000, Color::rgb(250, 250, 0), 10.0);
+        let second = take(1, Color::rgb(0, 0, 200), -3000, Color::rgb(0, 250, 250), 50.0);
+        let mut tl = Timeline::new(&first);
+        tl.add_recording("Take 2.sgvideo", second, 500_000, None, &[]).unwrap();
+        let mut c = Composer::new(first.clone(), &tl, 64, 48);
+        assert!(middle(&c.frame(&tl, 200_000)).r >= 100, "the first alone");
+        assert!(middle(&c.frame(&tl, 1_000_000)).b > 150, "the second over it");
+        assert!(middle(&c.frame(&tl, 1_700_000)).r >= 100, "the first again after the second ends");
+        // Both heard together.
+        let both = mix(&first, &tl, to_samples(1_000_000), 1)[0];
+        assert!((both - (1000.0 - 3000.0) / 32768.0).abs() < 1e-4, "{both}");
+        // The second's screen moved under the first's: the first shows.
+        tl.move_track(0, 99).unwrap();
+        assert!(middle(&c.frame(&tl, 1_000_000)).r >= 100);
+    }
+
+    #[test]
+    fn cutting_and_splitting_work_across_both_recordings() {
+        let (first, _, mut tl) = two_takes();
+        // From 1.5 s (the first's) to 3 s (a second into the other's): both close up.
+        tl.cut(1_500_000, 3_000_000).unwrap();
+        assert_eq!(tl.length(), 3_500_000);
+        let mut c = Composer::new(first.clone(), &tl, 64, 48);
+        assert_eq!(middle(&c.frame(&tl, 1_400_000)).r, 114, "the first, 1.4 s in");
+        let b = middle(&c.frame(&tl, 1_600_000));
+        assert_eq!((b.r, b.b > 150), (11, true), "the second, 1.1 s into it");
+        assert!((mix(&first, &tl, to_samples(1_600_000), 1)[0] + 3000.0 / 32768.0).abs() < 1e-4);
+        // Split across every track and the second half of the other's moved later: a gap.
+        tl.split(2_500_000, None).unwrap();
+        let k = tl.clip_at(0, 3_000_000).unwrap();
+        tl.move_clip(0, k, 4_000_000).unwrap();
+        assert_eq!(middle(&c.frame(&tl, 3_000_000)), Color::BLACK, "nothing of either there");
+        assert!(middle(&c.frame(&tl, 4_100_000)).b > 150);
+        // Faster, backwards, a look: as on the first's tracks.
+        let first_clip = tl.clip_at(0, 1_600_000).unwrap();
+        tl.set_reverse(0, first_clip, true).unwrap();
+        tl.set_clip_look(0, first_clip, |l| l.saturation = -100).unwrap();
+        let grey = middle(&c.frame(&tl, 1_600_000));
+        assert!(grey.r.abs_diff(grey.b) < 30, "{grey:?}");
+        assert!(tl.set_speed(0, 3_000_000, 200, None).is_ok());
+    }
+
+    #[test]
+    fn a_recording_that_isnt_found_is_black_and_silent_and_nothing_breaks() {
+        let (first, _, tl) = two_takes();
+        // Saved and read back: the other recording listed but not read (its file is missing).
+        let json = serde_json::to_string(&tl).unwrap();
+        let back: Timeline = serde_json::from_str(&json).unwrap();
+        let back = back.checked(&first);
+        assert_eq!(back.sources.unread().len(), 1);
+        assert_eq!(back.tracks.len(), 6, "its tracks kept, as saved");
+        assert_eq!(back.length(), 5_000_000);
+        assert_eq!(back.track_label(0, &first), "Screen · Take 2");
+        let mut c = Composer::new(first.clone(), &back, 64, 48);
+        assert_eq!(middle(&c.frame(&back, 3_000_000)), Color::BLACK);
+        assert!(mix(&first, &back, to_samples(3_000_000), 4800).iter().all(|s| s.abs() < 1e-6), "silent");
+        assert!(loudness(&first, &back, 1).is_none());
+        // The first is as it was.
+        assert!(middle(&c.frame(&back, 1_000_000)).r >= 100);
+        // Found again: it plays.
+        let mut found = back.clone();
+        assert!(found.attach_source(1, take(3, Color::rgb(0, 0, 200), -3000, Color::rgb(0, 250, 250), 50.0)));
+        assert!(!found.attach_source(7, first.clone()), "not one of the video's");
+        assert!(middle(&c.frame(&found, 3_000_000)).b > 150);
+        // A track of a recording that isn't listed goes; junk numbers are safe.
+        let mut junk = back.clone();
+        junk.tracks[0].source = 42;
+        junk.tracks[1].clips = vec![Clip::new(u64::MAX, u64::MAX, u64::MAX)];
+        let junk = junk.checked(&first);
+        assert_eq!(junk.tracks.len(), 5);
+        let _ = Composer::new(first.clone(), &junk, 64, 48).frame(&junk, u64::MAX / 2);
+        let _ = mix(&first, &junk, u64::MAX / 8, 100);
+    }
+
+    #[test]
+    fn edits_saved_before_videos_had_several_recordings_read_and_save_as_they_were() {
+        let first = take(2, Color::rgb(100, 0, 0), 1000, Color::rgb(250, 250, 0), 10.0);
+        let mut tl = Timeline::new(&first);
+        tl.cut(0, 500_000).unwrap();
+        let json = serde_json::to_value(&tl).unwrap();
+        assert!(json.get("sources").is_none(), "nothing new is written for a video of one recording");
+        assert!(json["tracks"].as_array().unwrap().iter().all(|t| t.get("source").is_none()));
+        assert!(json["cameras"].as_array().is_none_or(|c| c.iter().all(|c| c.get("source").is_none())));
+        // An old file's edits (no sources, no source on a track) read as they were.
+        let back: Timeline = serde_json::from_value(json).unwrap();
+        assert_eq!(back.clone().checked(&first), tl.clone().checked(&first));
+        assert!(back.tracks.iter().all(|t| t.source == 0) && back.sources.is_empty());
+    }
+
+    #[test]
+    fn zooms_follow_the_clicks_and_the_pointer_of_each_recording_where_it_plays() {
+        use crate::zoom::{ClickAt, Follow, PointerAt, Pointing, follow_clicks_of, follow_pointer_of};
+        let (first, second, tl) = two_takes();
+        // Each take clicked a second in: on the timeline at 1 s and at 3 s.
+        let clicks =
+            |r: &Recording| -> Vec<ClickAt> { r.pointer.clicks().iter().map(|c| ClickAt { t: c.t, x: c.x / 64.0, y: c.y / 48.0 }).collect() };
+        let way =
+            |r: &Recording| -> Vec<PointerAt> { r.pointer.samples().iter().map(|p| PointerAt { t: p.t, x: p.x / 64.0, y: p.y / 48.0 }).collect() };
+        let (c1, c2, w1, w2) = (clicks(&first), clicks(&second), way(&first), way(&second));
+        let both = [Pointing { source: 0, way: &w1, clicks: &c1 }, Pointing { source: 1, way: &w2, clicks: &c2 }];
+        let zooms = follow_clicks_of(&tl, &both, 0.5);
+        let covers = |at: u64| zooms.iter().any(|z| z.at <= at && at < z.end());
+        assert!(covers(1_000_000) && covers(3_000_000), "{:?}", zooms.iter().map(|z| (z.at, z.end())).collect::<Vec<_>>());
+        // Only the first's: nothing at 3 s.
+        let one = follow_clicks_of(&tl, &both[..1], 0.5);
+        assert!(!one.iter().any(|z| z.at <= 3_000_000 && 3_000_000 < z.end()));
+        // The pointer followed (over longer takes): in on each take's spot while it plays.
+        let (first, second) = (take(6, Color::rgb(100, 0, 0), 0, Color::BLACK, 10.0), take(6, Color::rgb(0, 0, 200), 0, Color::BLACK, 50.0));
+        let mut tl = Timeline::new(&first);
+        tl.add_recording("Take 2.sgvideo", second.clone(), 6_000_000, None, &[]).unwrap();
+        let (c1, c2, w1, w2) = (clicks(&first), clicks(&second), way(&first), way(&second));
+        let both = [Pointing { source: 0, way: &w1, clicks: &c1 }, Pointing { source: 1, way: &w2, clicks: &c2 }];
+        let follow = follow_pointer_of(&tl, &both, Follow { zoom: 2.0, smooth: 0.5 });
+        assert!(!follow.is_empty());
+        let mut z = tl.clone();
+        let mut layer = None;
+        for item in follow {
+            let at = item.at;
+            layer = Some(z.place(item, layer, at).unwrap().0);
+        }
+        // The closest it goes in on each take, and where.
+        let closest =
+            |from: u64, to: u64| (from..to).step_by(50_000).map(|t| crate::zoom::view_at(&z, t)).min_by(|a, b| a.w.total_cmp(&b.w)).unwrap();
+        let (a, b) = (closest(0, 6_000_000), closest(6_000_000, 12_000_000));
+        assert!(a.w < 0.9 && b.w < 0.9, "{a:?} {b:?}");
+        assert!(a.x + a.w / 2.0 < b.x + b.w / 2.0, "the first's pointer is at the left, the second's at the right: {a:?} {b:?}");
+    }
+
+    #[test]
+    fn picked_streams_are_tracks_and_those_left_out_are_hidden_or_muted() {
+        let first = take(2, Color::rgb(100, 0, 0), 1000, Color::rgb(250, 250, 0), 10.0);
+        let second = take(1, Color::rgb(0, 0, 200), -3000, Color::rgb(0, 250, 250), 50.0);
+        let mut tl = Timeline::new(&first);
+        // Only its screen and microphone, the microphone muted.
+        let (id, made) = tl.add_recording("Take 2.sgvideo", second.clone(), 2_000_000, Some(&[0, 1]), &[1]).unwrap();
+        assert_eq!(made, vec![0, 1]);
+        assert!(!tl.tracks[0].muted && tl.tracks[1].muted);
+        assert!(mix(&first, &tl, to_samples(2_500_000), 1)[0].abs() < 1e-6, "muted");
+        tl.show_streams(id, &[0, 1]).unwrap();
+        assert!((mix(&first, &tl, to_samples(2_500_000), 1)[0] + 3000.0 / 32768.0).abs() < 1e-4, "heard once shown");
+        assert!(tl.show_streams(9, &[]).is_err());
+        // Refused: a track it hasn't, nothing to add.
+        assert!(tl.add_recording("x.sgvideo", second.clone(), 0, Some(&[9]), &[]).is_err());
+        assert!(tl.add_recording("x.sgvideo", second.clone(), 0, Some(&[]), &[]).is_err());
+        assert!(tl.add_recording("   ", second, 0, None, &[]).is_err(), "no path");
     }
 }
