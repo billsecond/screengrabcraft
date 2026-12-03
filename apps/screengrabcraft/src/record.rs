@@ -20,7 +20,7 @@ use screengrabcraft_media::pointer;
 use screengrabcraft_media::recording::{self, FileSource, Header, RecordingWriter, StreamInfo, StreamKind};
 use screengrabcraft_media::timeline::Timeline;
 use screengrabcraft_model::settings::VideoOptions;
-use screengrabcraft_model::{IRect, MonitorChoice, Raster, RecordArea, RecorderOptions};
+use screengrabcraft_model::{IRect, MonitorChoice, Raster, RecordArea, RecorderOptions, ScrollDirection};
 use screengrabcraft_render::anim::GifWriter;
 use screengrabcraft_render::stitch::{Next, Pacer, Step, Stitcher};
 
@@ -65,6 +65,8 @@ pub struct Recording {
     pub lost: Arc<AtomicU32>,
     /// A scrolling capture is scrolling by itself (else the owner scrolls it).
     pub by_itself: Arc<AtomicBool>,
+    /// Which way a scrolling capture's page goes.
+    pub direction: ScrollDirection,
     /// What the owner draws on the screen while it records, drawn into its frames.
     pub ink: crate::ink::SharedInk,
     /// Whether it can be drawn on: one area or one monitor, on Windows (which keeps the drawing
@@ -164,8 +166,11 @@ pub struct ScrollPlan {
     /// The service turns the wheel over the area (where the system lets it); else the owner
     /// scrolls.
     pub by_itself: bool,
-    /// The longest the picture gets, in its pixels.
+    /// The longest the picture gets, in its pixels (its longer side, when the page goes any way).
     pub longest: u32,
+    /// Which way the page goes: by itself it turns the wheel that way (any way: down, then the
+    /// owner scrolls on).
+    pub direction: ScrollDirection,
 }
 
 /// Starts recording part of a monitor (`area` in its pixels; `desktop` the same on the desktop).
@@ -216,6 +221,7 @@ pub fn start(
         progress,
         lost,
         by_itself,
+        direction: scroll.direction,
         drawable: kind == Kind::Gif && cfg!(target_os = "windows"),
         camera_full: Arc::default(),
         can_swap: false,
@@ -341,33 +347,37 @@ fn scrolling(
 ) -> Result<Output, String> {
     let mut grabber = screengrabcraft_capture::grabber(monitor, area).map_err(|e| e.to_string())?;
     let mut grab = move || grabber().map_err(|e| e.to_string());
-    let mut turn = move |t: i32| screengrabcraft_capture::scroll::wheel(over, t);
+    let mut turn = move |t: i32, across: bool| {
+        if across { screengrabcraft_capture::scroll::sideways(over, t) } else { screengrabcraft_capture::scroll::wheel(over, t) }
+    };
+    log::info!("scrolling capture {:?}: {}×{} px, at most {} px long", plan.direction, area.w, area.h, plan.longest);
     if plan.by_itself {
-        log::info!("scrolling by itself: {}×{} px, at most {} px long", area.w, area.h, plan.longest);
         std::thread::sleep(SCROLL_SETTLE);
     }
-    let wheel: Option<&mut dyn FnMut(i32) -> Result<(), String>> = if plan.by_itself { Some(&mut turn) } else { None };
-    let s = scroll_frames(&mut grab, wheel, plan.longest, SCROLL_TICK, flags, &|| wake.request_repaint());
+    let wheel: Option<&mut dyn FnMut(i32, bool) -> Result<(), String>> = if plan.by_itself { Some(&mut turn) } else { None };
+    let s = scroll_frames(&mut grab, wheel, plan.direction, plan.longest, SCROLL_TICK, flags, &|| wake.request_repaint());
     if cancel.load(Ordering::SeqCst) {
         return Ok(Output::Cancelled);
     }
     s.finish().map(Output::Picture).ok_or_else(|| "nothing was captured".to_string())
 }
 
-/// A scrolling capture's frames: one from `grab` every `tick`, joined to the picture, until it's
-/// stopped, `longest` rows long, or as long as a picture gets. With a `wheel` it scrolls by itself
-/// as [`Pacer`] says, and stops at the end of the page; where the page doesn't move (or the wheel
-/// can't be turned) it's left to the owner, and `by_itself` says so.
+/// A scrolling capture's frames of a page that goes `direction`: one from `grab` every `tick`,
+/// joined to the picture, until it's stopped, `longest` long, or as long as a picture gets. With a
+/// `wheel` (a turn, and whether it's the sideways wheel) it scrolls by itself as [`Pacer`] says,
+/// and stops at the end of the page; where the page doesn't move (or the wheel can't be turned,
+/// or a page that goes any way is at its end) it's left to the owner, and `by_itself` says so.
 fn scroll_frames(
     grab: &mut dyn FnMut() -> Result<Raster, String>,
-    mut wheel: Option<&mut dyn FnMut(i32) -> Result<(), String>>,
+    mut wheel: Option<&mut dyn FnMut(i32, bool) -> Result<(), String>>,
+    direction: ScrollDirection,
     longest: u32,
     tick: Duration,
     flags: &Flags,
     wake: &dyn Fn(),
 ) -> Stitcher {
-    let mut s = Stitcher::new();
-    let mut pacer = Pacer::new(longest);
+    let mut s = Stitcher::toward(direction, longest);
+    let mut pacer = Pacer::toward(direction, longest);
     let by_hand = |pacer: &mut Pacer, why: &str| {
         log::info!("scrolling by hand: {why}");
         pacer.hand_over();
@@ -397,14 +407,16 @@ fn scroll_frames(
                 }
                 match pacer.after(step, s.length()) {
                     Next::Wheel(t) => {
+                        let across = pacer.sideways();
                         if let Some(turn) = wheel.as_mut()
-                            && let Err(e) = turn(t)
+                            && let Err(e) = turn(t, across)
                         {
                             by_hand(&mut pacer, &e);
                             wheel = None;
                         }
                     }
                     Next::Wait => {}
+                    Next::ByHand if pacer.has_moved() => by_hand(&mut pacer, "the end of the page: the owner scrolls on, any way"),
                     Next::ByHand => by_hand(&mut pacer, "the wheel doesn't move the area"),
                     Next::Stop(end) => {
                         log::info!("scrolling capture done ({end:?}): {} px", s.length());
@@ -563,6 +575,7 @@ pub fn start_video(plan: VideoPlan, wake: egui::Context) -> Result<Recording, St
         progress: Arc::default(),
         lost: Arc::default(),
         by_itself: Arc::default(),
+        direction: ScrollDirection::default(),
         ink: crate::ink::SharedInk::default(),
         drawable: cfg!(target_os = "windows") && matches!(plan.screen, Screen::Part { .. } | Screen::Monitor { .. }),
         camera_full: Arc::default(),
@@ -1904,7 +1917,8 @@ mod tests {
         let end = 700u32;
         let turns = std::cell::Cell::new(0u32);
         let mut grab = || -> Result<Raster, String> { Ok(page_view(top.get())) };
-        let mut wheel = |t: i32| -> Result<(), String> {
+        let mut wheel = |t: i32, across: bool| -> Result<(), String> {
+            assert!(!across, "the wheel down the page");
             turns.set(turns.get() + 1);
             // 45 rows a notch, as a browser might.
             let moved = (i64::from(top.get()) + i64::from(t) * 45 / 120).clamp(0, i64::from(end));
@@ -1913,7 +1927,7 @@ mod tests {
         };
         let (stop, progress, lost, by_itself) = (AtomicBool::new(false), AtomicU32::new(0), AtomicU32::new(0), AtomicBool::new(true));
         let f = flags(&stop, &progress, &lost, &by_itself);
-        let s = scroll_frames(&mut grab, Some(&mut wheel), 60_000, Duration::ZERO, &f, &|| {});
+        let s = scroll_frames(&mut grab, Some(&mut wheel), ScrollDirection::Down, 60_000, Duration::ZERO, &f, &|| {});
         let out = s.finish().unwrap();
         assert_eq!(out.height(), 90 + end, "the whole page");
         assert_eq!(progress.load(Ordering::SeqCst), 90 + end);
@@ -1936,14 +1950,14 @@ mod tests {
             frame.set(frame.get() + 1);
             Ok(page_view(frame.get().saturating_sub(20) * 30))
         };
-        let mut wheel = |_t: i32| -> Result<(), String> { Ok(()) };
+        let mut wheel = |_t: i32, _across: bool| -> Result<(), String> { Ok(()) };
         let (stop, progress, lost, by_itself) = (AtomicBool::new(false), AtomicU32::new(0), AtomicU32::new(0), AtomicBool::new(true));
         let f = flags(&stop, &progress, &lost, &by_itself);
-        let s = scroll_frames(&mut grab, Some(&mut wheel), 400, Duration::ZERO, &f, &|| {});
+        let s = scroll_frames(&mut grab, Some(&mut wheel), ScrollDirection::Down, 400, Duration::ZERO, &f, &|| {});
         assert!(!by_itself.load(Ordering::SeqCst), "handed over to the owner");
         assert!((400..430).contains(&s.length()), "stopped at the longest: {}", s.length());
         // A wheel that can't be turned hands over too, and Done stops it.
-        let mut broken = |_t: i32| -> Result<(), String> { Err("no wheel here".to_string()) };
+        let mut broken = |_t: i32, _across: bool| -> Result<(), String> { Err("no wheel here".to_string()) };
         let mut still = || -> Result<Raster, String> { Ok(page_view(0)) };
         by_itself.store(true, Ordering::SeqCst);
         let stopper = std::thread::scope(|sc| {
@@ -1951,10 +1965,102 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
                 stop.store(true, Ordering::SeqCst);
             });
-            scroll_frames(&mut still, Some(&mut broken), 400, Duration::from_millis(1), &f, &|| {})
+            scroll_frames(&mut still, Some(&mut broken), ScrollDirection::Right, 400, Duration::from_millis(1), &f, &|| {})
         });
         assert!(!by_itself.load(Ordering::SeqCst));
-        assert_eq!(stopper.length(), 90);
+        assert_eq!(stopper.length(), 64, "across: as wide as the area");
+    }
+
+    /// A made-up wide page, every column its own, seen through an area of 64 × 90 from `left`.
+    fn wide_view(left: u32) -> Raster {
+        let (w, h) = (64u32, 90u32);
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let c = left + x;
+                px.extend_from_slice(&[(c.wrapping_mul(2_654_435_761) >> 9) as u8, (c * 3 + y * 5) as u8, (y * 11) as u8, 255]);
+            }
+        }
+        Raster::new(w, h, px).unwrap()
+    }
+
+    /// Right and left across a made-up page (never the owner's windows): it turns the sideways
+    /// wheel the way the page goes and stops at its edge, the picture reading straight across.
+    #[test]
+    fn a_scrolling_capture_scrolls_a_wide_page_right_or_left_by_itself() {
+        let end = 500u32;
+        for (direction, start, way) in [(ScrollDirection::Right, 0, 1), (ScrollDirection::Left, end, -1)] {
+            let left = std::cell::Cell::new(start);
+            let mut grab = || -> Result<Raster, String> { Ok(wide_view(left.get())) };
+            let mut wheel = |t: i32, across: bool| -> Result<(), String> {
+                assert!(across, "{direction:?}: the sideways wheel");
+                assert_eq!(t.signum(), way, "{direction:?}: {t}");
+                // 40 columns a notch.
+                left.set((i64::from(left.get()) + i64::from(t) * 40 / 120).clamp(0, i64::from(end)) as u32);
+                Ok(())
+            };
+            let (stop, progress, lost, by_itself) = (AtomicBool::new(false), AtomicU32::new(0), AtomicU32::new(0), AtomicBool::new(true));
+            let f = flags(&stop, &progress, &lost, &by_itself);
+            let s = scroll_frames(&mut grab, Some(&mut wheel), direction, 60_000, Duration::ZERO, &f, &|| {});
+            assert!(by_itself.load(Ordering::SeqCst), "{direction:?}: by itself all the way");
+            assert_eq!(progress.load(Ordering::SeqCst), 64 + end, "{direction:?}");
+            let out = s.finish().unwrap();
+            assert_eq!((out.width(), out.height()), (64 + end, 90), "{direction:?}");
+            for x in [0, 300, 563] {
+                assert_eq!(out.pixel(x, 7), wide_view(x).pixel(0, 7), "{direction:?} column {x}");
+            }
+        }
+    }
+
+    /// A page that goes any way is scrolled down by itself to its end, then the owner scrolls it
+    /// across, and the picture grows that way too.
+    #[test]
+    fn a_page_that_goes_any_way_is_scrolled_down_then_by_hand() {
+        let (w, h) = (64u32, 90u32);
+        let pos = std::cell::Cell::new((0u32, 0u32));
+        let frames = std::cell::Cell::new(0u32);
+        let at_end = std::cell::Cell::new(None::<u32>);
+        // A page 300 rows down, as wide as you like: every pixel its own.
+        let view = |x0: u32, y0: u32| {
+            let mut px = Vec::with_capacity((w * h * 4) as usize);
+            for y in y0..y0 + h {
+                for x in x0..x0 + w {
+                    let v = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(2_246_822_519)).rotate_left(13).wrapping_mul(3_266_489_917);
+                    px.extend_from_slice(&[v as u8, (v >> 8) as u8, (v >> 16) as u8, 255]);
+                }
+            }
+            Raster::new(w, h, px).unwrap()
+        };
+        let (stop, progress, lost, by_itself) = (AtomicBool::new(false), AtomicU32::new(0), AtomicU32::new(0), AtomicBool::new(true));
+        let mut grab = || -> Result<Raster, String> {
+            frames.set(frames.get() + 1);
+            // Once it hands over, the owner scrolls right 30 columns a frame, then presses Done.
+            if !by_itself.load(Ordering::SeqCst) {
+                let start = at_end.get().unwrap_or(frames.get());
+                at_end.set(Some(start));
+                let since = frames.get() - start;
+                pos.set(((since * 30).min(120), pos.get().1));
+                if since > 8 {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
+            let (x, y) = pos.get();
+            Ok(view(x, y))
+        };
+        let mut wheel = |t: i32, across: bool| -> Result<(), String> {
+            assert!(!across && t > 0, "down the page by itself");
+            let (x, y) = pos.get();
+            pos.set((x, (i64::from(y) + i64::from(t) * 40 / 120).clamp(0, 300) as u32));
+            Ok(())
+        };
+        let f = flags(&stop, &progress, &lost, &by_itself);
+        let s = scroll_frames(&mut grab, Some(&mut wheel), ScrollDirection::Any, 60_000, Duration::ZERO, &f, &|| {});
+        assert!(!by_itself.load(Ordering::SeqCst), "left to the owner at the end of the page");
+        let out = s.finish().unwrap();
+        assert_eq!((out.width(), out.height()), (w + 120, h + 300));
+        assert_eq!(out.pixel(5, 5), view(5, 5).pixel(0, 0), "the top of the page");
+        assert_eq!(out.pixel(w + 119, h + 299), view(w + 119, h + 299).pixel(0, 0), "the far corner");
+        assert_eq!(out.pixel(w + 100, 10).map(|c| c.a), Some(0), "never seen: see-through");
     }
 
     fn mon(id: u32, name: &str, rect: IRect, primary: bool) -> Monitor {
@@ -2128,11 +2234,12 @@ mod tests {
     #[test]
     fn the_clock_stands_still_while_paused_and_scrolling_cant_be() {
         // Scrolled by hand: a test never turns the wheel over the owner's windows.
-        let by_hand = ScrollPlan { by_itself: false, longest: 1000 };
+        let by_hand = ScrollPlan { by_itself: false, longest: 1000, direction: ScrollDirection::Right };
         let mut rec =
             start(Kind::Scrolling, u32::MAX, IRect::new(0, 0, 10, 10), IRect::new(0, 0, 10, 10), 10, 1, by_hand, egui::Context::default()).unwrap();
         rec.set_paused(true);
         assert!(!rec.is_paused(), "a scrolling capture isn't paused");
+        assert_eq!(rec.direction, ScrollDirection::Right, "the way it goes, for its controls");
         rec.cancel();
         let off = VideoOptions {
             system_sound: false,

@@ -7,7 +7,8 @@
 //! screengrabcraft-cli run IN --cmd ID[=JSON]... [--model FILE] [--picture FILE]... [-o OUT]
 //!                                                      editing commands, as the editor runs them
 //! screengrabcraft-cli commands                            every editing command, as JSON
-//! screengrabcraft-cli stitch FRAME... -o OUT              join the frames of a scrolling page
+//! screengrabcraft-cli stitch FRAME... -o OUT [--direction down|up|right|left|any]
+//!                                                      join the frames of a scrolling page
 //! screengrabcraft-cli service install|uninstall|status    the capture service at sign-in
 //! screengrabcraft-cli --version
 //! ```
@@ -21,7 +22,7 @@ use std::process::ExitCode;
 
 use screengrabcraft_capture as capture;
 use screengrabcraft_engine::Session;
-use screengrabcraft_model::{Document, IRect, ImageFormat, PROJECT_EXT, Raster};
+use screengrabcraft_model::{Document, IRect, ImageFormat, PROJECT_EXT, Raster, ScrollDirection};
 use screengrabcraft_render::project;
 use serde_json::{Value, json};
 
@@ -33,7 +34,7 @@ const USAGE: &str = "usage:
   screengrabcraft-cli text IN [--json]
   screengrabcraft-cli run IN --cmd ID[=JSON] [--cmd ...] [--model FILE] [--picture FILE]... [-o OUT]
   screengrabcraft-cli commands
-  screengrabcraft-cli stitch FRAME... -o OUT
+  screengrabcraft-cli stitch FRAME... -o OUT [--direction down|up|right|left|any]
   screengrabcraft-cli service install|uninstall|status
   screengrabcraft-cli --version
 
@@ -318,18 +319,28 @@ impl screengrabcraft_engine::ReadText for SystemText {
     }
 }
 
+/// The way the page goes for `stitch`: `--direction down|up|right|left|any`, down if not given.
+fn stitch_direction(args: &[String]) -> R<ScrollDirection> {
+    if !args.iter().any(|a| a == "--direction") {
+        return Ok(ScrollDirection::Down);
+    }
+    let word = opt(args, "--direction").ok_or("--direction needs down, up, right, left or any")?;
+    ScrollDirection::from_word(word).ok_or_else(|| format!("--direction {word}: use down, up, right, left or any"))
+}
+
 fn cmd_stitch(args: &[String]) -> R<()> {
-    let frames = positional(args, &["-o", "--output"]);
+    let direction = stitch_direction(args)?;
+    let frames = positional(args, &["-o", "--output", "--direction"]);
     if frames.len() < 2 {
         return Err("stitch needs two frames or more".to_string());
     }
-    let mut s = screengrabcraft_render::stitch::Stitcher::new();
+    let out = output(args).ok_or("stitch needs -o OUT")?;
+    let mut s = screengrabcraft_render::stitch::Stitcher::toward(direction, screengrabcraft_model::MAX_SIDE);
     for f in &frames {
         let bytes = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
         let r = screengrabcraft_render::decode(&bytes).map_err(|e| format!("{f}: {e}"))?;
         eprintln!("{f}: {:?}", s.push(r));
     }
-    let out = output(args).ok_or("stitch needs -o OUT")?;
     write_picture(&s.finish().ok_or("nothing to join")?, &out)?;
     println!("{}", out.display());
     Ok(())
@@ -352,4 +363,59 @@ fn cmd_service(what: Option<&str>) -> R<()> {
     };
     println!("{msg}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn stitch_takes_the_way_the_page_goes() {
+        assert_eq!(stitch_direction(&args(&["a.png", "b.png", "-o", "out.png"])), Ok(ScrollDirection::Down), "down unless told");
+        for d in ScrollDirection::ALL {
+            assert_eq!(stitch_direction(&args(&["a.png", "--direction", d.word(), "b.png"])), Ok(d));
+        }
+        assert_eq!(stitch_direction(&args(&["--direction", "RIGHT"])), Ok(ScrollDirection::Right));
+        for bad in [&["a.png", "--direction"][..], &["--direction", "diagonal"], &["--direction", ""]] {
+            assert!(stitch_direction(&args(bad)).is_err(), "{bad:?}");
+        }
+        // The way isn't taken for a frame.
+        let frames = positional(&args(&["a.png", "--direction", "left", "b.png", "-o", "out.png"]), &["-o", "--output", "--direction"]);
+        assert_eq!(frames, args(&["a.png", "b.png"]));
+    }
+
+    /// Frames of a made-up wide page, written as files, joined across from the command line.
+    #[test]
+    fn stitch_joins_a_page_scrolled_right() {
+        let dir = std::env::temp_dir().join(format!("sgc-cli-stitch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (80u32, 50u32);
+        let frame = |left: u32| {
+            let mut px = Vec::new();
+            for y in 0..h {
+                for x in left..left + w {
+                    let v = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(2_246_822_519)).rotate_left(11).wrapping_mul(3_266_489_917);
+                    px.extend_from_slice(&[v as u8, (v >> 8) as u8, (v >> 16) as u8, 255]);
+                }
+            }
+            Raster::new(w, h, px).unwrap()
+        };
+        let mut words = vec!["--direction".to_string(), "right".to_string()];
+        for left in [0, 30, 60, 100] {
+            let path = dir.join(format!("frame-{left}.png"));
+            write_picture(&frame(left), &path).unwrap();
+            words.push(path.to_string_lossy().to_string());
+        }
+        let out = dir.join("joined.png");
+        words.extend(["-o".to_string(), out.to_string_lossy().to_string()]);
+        cmd_stitch(&words).unwrap();
+        let joined = screengrabcraft_render::decode(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!((joined.width(), joined.height()), (w + 100, h));
+        assert_eq!(joined.pixel(w + 99, 7), frame(100).pixel(w - 1, 7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
