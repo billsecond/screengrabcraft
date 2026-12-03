@@ -239,6 +239,7 @@ mod tests {
                 locked: false,
                 solo: false,
                 mono: false,
+                source: 0,
             }],
             camera: CameraLayout::default(),
             captions: CaptionOptions::default(),
@@ -256,6 +257,7 @@ mod tests {
             pointer_paths: Vec::new(),
             camera_full: Vec::new(),
             cameras: Vec::new(),
+            sources: Default::default(),
         }
     }
 

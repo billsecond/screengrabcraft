@@ -1475,6 +1475,7 @@ fn camera_look(o: &VideoOptions, cameras: &[u8]) -> Option<Timeline> {
         .skip(1)
         .enumerate()
         .map(|(rank, &stream)| screengrabcraft_media::timeline::OtherCamera {
+            source: 0,
             stream,
             layout: look(screengrabcraft_media::timeline::other_camera_layout(rank)),
         })

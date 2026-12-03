@@ -972,6 +972,51 @@ mod tests {
         d
     }
 
+    /// Another take of the same screen: all blue, a lower hum.
+    fn blue_take(secs: u64) -> Arc<Recording> {
+        let mut w = writer();
+        for t in 0..secs * 10 {
+            w.video_frame(0, t * 100_000, &Raster::filled(97, 61, Color::rgb(20, 40, 220)).unwrap()).unwrap();
+            w.audio(1, t * 4800, &[-2000i16; 4800]).unwrap();
+        }
+        Arc::new(Recording::open(Box::new(w.finish(secs * 1_000_000).unwrap())).unwrap())
+    }
+
+    #[test]
+    fn a_video_of_two_recordings_is_as_long_as_both_and_shows_each_in_its_turn() {
+        let (first, second) = (recording(2), blue_take(1));
+        let mut tl = Timeline::new(&first);
+        tl.add_recording("Take 2.sgvideo", second, 2_000_000, None, &[]).unwrap();
+        let none: Arc<dyn MediaStore> = Arc::new(crate::layer_draw::NoMedia);
+        let dir = dir("two-takes");
+        // An animated PNG: three seconds at ten a second, the last of them blue.
+        let out = dir.join("both.png");
+        let s = ExportSettings { fps: 10, ..ExportSettings::default() };
+        let done = export_apng(first.clone(), &tl, None, none.clone(), &out, s, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!((done.width, done.height, done.frames), (96, 60, 30));
+        let (frames, _) = apng_played(&std::fs::read(&out).unwrap());
+        assert_eq!(frames.iter().map(|f| u64::from(f.1)).sum::<u64>(), 3_000, "three seconds");
+        let blue = |pic: &Raster| pic.pixels().chunks(4).filter(|p| p[2] > 180 && p[0] < 60).count() > 96 * 60 * 9 / 10;
+        let last = &frames.last().unwrap().0;
+        assert!(blue(last), "the second take at the end");
+        assert!(!blue(&frames[0].0) && frames[0].0.pixels().chunks(4).any(|p| p == [0x4E, 0x3C, 0xA8, 255]), "the first at the start");
+        // The sound: as long, the second's hum in its last second.
+        let wav = dir.join("both.wav");
+        let done = export_wav(first.clone(), &tl, none.clone(), &wav, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!(done.duration_us, 3_000_000);
+        let bytes = std::fs::read(&wav).unwrap();
+        let at = |s: usize| i16::from_le_bytes(bytes[44 + s * 4..44 + s * 4 + 2].try_into().unwrap());
+        assert!((i32::from(at(2 * 48_000 + 24_000)) + 2000).abs() < 3, "{}", at(2 * 48_000 + 24_000));
+        // A GIF and an MP4 of it are as long.
+        let gif = dir.join("both.gif");
+        let done = export_gif(first.clone(), &tl, None, none.clone(), &gif, s, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!(done.frames, 30);
+        let mp4 = dir.join("both.mp4");
+        let done = export(first, &tl, &mp4, ExportSettings { codec: Codec::Av1, ..s }, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!((done.frames, done.duration_us), (30, 3_000_000));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn an_edited_recording_becomes_an_mp4_of_the_edited_length() {
         let rec = recording(5);

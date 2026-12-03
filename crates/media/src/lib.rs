@@ -30,6 +30,7 @@ pub mod mp4;
 pub mod opus;
 pub mod pointer;
 pub mod recording;
+pub mod sources;
 pub mod stock;
 pub mod stretch;
 pub mod timeline;

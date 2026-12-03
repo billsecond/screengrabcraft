@@ -796,6 +796,7 @@ mod tests {
             locked: false,
             solo: false,
             mono: false,
+            source: 0,
         };
         Timeline {
             tracks: vec![track(0, StreamKind::Screen), track(1, StreamKind::SystemSound), track(2, StreamKind::Microphone)],
@@ -815,6 +816,7 @@ mod tests {
             pointer_paths: Vec::new(),
             camera_full: Vec::new(),
             cameras: Vec::new(),
+            sources: Default::default(),
         }
     }
 

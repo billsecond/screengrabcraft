@@ -39,6 +39,45 @@ pub const FROM_CAPTURE: &str = "--from-capture";
 pub const VIDEO: &str = "--video";
 /// The video editor's name among the running programs ([`crate::instance`]).
 pub const VIDEO_INSTANCE: &str = "video-editor";
+/// Record More: what the video editor asks the capture service with, before the capture it wants
+/// (`--add-to <video> --capture production`, [`record_more_args`]): the recording, when it ends,
+/// is for that video. The service hands it back the same way (`--add-to <video> <recording>`),
+/// and the video editor adds it to that video ([`added_to`]) instead of opening it on its own.
+pub const ADD_TO: &str = "--add-to";
+
+/// What the video editor asks the capture service with to record more into the video `into` (its
+/// file): a Video Production recording, handed back for that video.
+pub fn record_more_args(into: &str) -> Vec<String> {
+    vec![ADD_TO.to_string(), into.to_string(), "--capture".to_string(), "production".to_string()]
+}
+
+/// The video a recording is to be added to (what follows [`ADD_TO`]), if one is named.
+pub fn add_to_of(args: &[String]) -> Option<String> {
+    let mut it = args.iter();
+    it.find(|a| a.as_str() == ADD_TO)?;
+    it.next().filter(|p| !p.starts_with("--") && !p.trim().is_empty()).cloned()
+}
+
+/// What a running editor was handed: the video named after [`ADD_TO`], if any, and the files (the
+/// rest that aren't words like `--from-capture`): to be added to that video, or else opened.
+pub fn added_to(args: &[String]) -> (Option<String>, Vec<String>) {
+    let to = add_to_of(args);
+    let mut files = Vec::new();
+    let mut skip = false;
+    for a in args {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if a == ADD_TO {
+            skip = true;
+            continue;
+        }
+        if !a.starts_with("--") {
+            files.push(a.clone());
+        }
+    }
+    (to, files)
+}
 
 fn exe_name(bin: &str) -> String {
     if cfg!(target_os = "windows") { format!("{bin}.exe") } else { bin.to_string() }
@@ -306,6 +345,28 @@ mod tests {
         let rec = video_args(&capture_args(&[CAPTIONS_COMING.to_string(), "a.sgvideo".to_string()]));
         assert_eq!(rec, vec!["--video", "--from-capture", "--captions-coming", "a.sgvideo"]);
         assert!(FROM_CAPTURE.starts_with("--"), "never taken for a file to open");
+    }
+
+    #[test]
+    fn record_more_goes_to_the_service_and_comes_back_for_the_video_that_asked() {
+        let video = r"C:\Users\me\OneDrive - Home\Captures\Week one.sgvideo";
+        // Asked of the service: the video first, then the capture it wants.
+        let asked = record_more_args(video);
+        assert_eq!(asked, vec!["--add-to", video, "--capture", "production"]);
+        assert_eq!(add_to_of(&asked).as_deref(), Some(video));
+        // Handed back to the video editor, as a capture: added to that video, not opened.
+        let made = r"C:\Users\me\OneDrive - Home\Captures\Recording 2.sgvideo";
+        let back = video_args(&capture_args(&[ADD_TO.to_string(), video.to_string(), made.to_string()]));
+        assert_eq!(added_to(&back), (Some(video.to_string()), vec![made.to_string()]));
+        // A recording handed over as ever is opened.
+        let plain = capture_args(&[CAPTIONS_COMING.to_string(), made.to_string()]);
+        assert_eq!(added_to(&plain), (None, vec![made.to_string()]));
+        // Junk: no video named, or a word in its place, adds to nothing.
+        assert_eq!(add_to_of(&[ADD_TO.to_string()]), None);
+        assert_eq!(add_to_of(&[ADD_TO.to_string(), "--capture".to_string()]), None);
+        assert_eq!(add_to_of(&[ADD_TO.to_string(), "  ".to_string()]), None);
+        assert_eq!(added_to(&[ADD_TO.to_string()]), (None, vec![]));
+        assert!(ADD_TO.starts_with("--"), "never taken for a file to open");
     }
 
     #[test]
