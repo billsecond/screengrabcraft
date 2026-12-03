@@ -1,3 +1,11 @@
+## What's new in 0.1.69
+
+### Video
+
+- **Several recordings in one video:** File, Add a Recording… (or drop a recording on the video) puts another recording at the end on tracks of its own, to cut, move and change like the first. Where two play at once, the one added later is on top. Each one's sound and pointer stay its own, and Zoom on the Clicks, Follow the Pointer and every export take them all in.
+- **Record More:** a button in the Video Editor starts a new recording, and when you stop it's added to the end of the video you were editing, following the pointer over its own part.
+- **Pick the sources:** when a recording with several cameras or microphones opens, or one is added, a window lists its screen, cameras, microphones and computer sound by name, all ticked. Untick what to leave out: it's hidden or muted, and can be brought back from its track.
+
 ## What's new in 0.1.68
 
 ### Video
