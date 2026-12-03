@@ -200,8 +200,7 @@ impl VideoView {
             .enumerate()
             .filter(|(i, t)| !t.kind.is_video() && !t.clips.is_empty() && moving.get("track").and_then(serde_json::Value::as_u64) != Some(*i as u64))
             .map(|(i, t)| {
-                let name =
-                    t.name.clone().or_else(|| self.rec.stream(t.stream).map(|s| s.kind.label().to_string())).unwrap_or_else(|| "Track".to_string());
+                let name = t.name.clone().unwrap_or_else(|| t.kind.label().to_string());
                 (name, json!({"track": i}))
             })
             .collect();

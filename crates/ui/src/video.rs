@@ -43,6 +43,7 @@ mod narration;
 mod pictures;
 mod screen_frame;
 mod sound;
+mod sources;
 pub(crate) mod transcript;
 mod transitions;
 mod yours;
@@ -357,6 +358,16 @@ pub struct VideoView {
     pub(crate) mics: narration::Mics,
     /// The pictures of a new video of pictures, waiting to be read in before they're put in turn.
     pub(crate) pictures_pending: Option<pictures::PicturesPending>,
+    /// Recordings being read to be added to the video, and the video's other recordings being
+    /// read again (by their numbers).
+    adding: Vec<sources::Reading>,
+    sources_reading: Vec<(u32, sources::ReadJob)>,
+    /// Windows picking a recording's sources, the first one up.
+    pickers: Vec<sources::Picker>,
+    /// The other recordings' sound waves, by their numbers.
+    source_waves: BTreeMap<u32, Waves>,
+    /// The video's other recordings that weren't found (their names): black and silent.
+    pub missing: Vec<String>,
 }
 
 /// A small button with a triangle pointing up (or down) for what `key` names (a track or a layer:
@@ -653,7 +664,22 @@ impl VideoView {
             mics: Default::default(),
             pictures_pending: None,
             type_words: false,
+            adding: Vec::new(),
+            sources_reading: Vec::new(),
+            pickers: Vec::new(),
+            source_waves: BTreeMap::new(),
+            missing: Vec::new(),
         }
+    }
+
+    /// What a track's recording says of it (its size, its device), if that recording is read.
+    pub(crate) fn stream_of(&self, track: &Track) -> Option<&recording::StreamInfo> {
+        self.session.timeline.recording(&self.rec, track.source).and_then(|r| r.stream(track.stream))
+    }
+
+    /// A sound track's wave, if it's been drawn.
+    fn wave_of(&self, track: &Track) -> Option<&Vec<(i16, i16)>> {
+        if track.source == 0 { self.waves.get(&track.stream) } else { self.source_waves.get(&track.source).and_then(|w| w.get(&track.stream)) }
     }
 
     /// Whether the recording's captions are on the picture (and there are some).
@@ -1318,6 +1344,7 @@ impl VideoView {
         let now = ctx.input(|i| i.time);
         self.poll_captions(ed, ctx, now);
         self.poll_media(ed, ctx);
+        self.poll_sources(ed, ctx);
         self.place_captions();
         // Export Transcript waiting for captions: asked for once they've come, let go if none do.
         if let Some(f) = self.transcript_after {
@@ -1373,7 +1400,7 @@ impl VideoView {
     fn keys(&mut self, ed: &mut Editor, ctx: &egui::Context) {
         // Export Video's windows take the keys (Enter, Esc) while one is up, and a name being
         // typed takes them too (Esc lets it go: see `rename_box`).
-        if ed.dialog.is_some() || self.export.is_some() || self.renaming.is_some() || ctx.egui_wants_keyboard_input() {
+        if ed.dialog.is_some() || self.export.is_some() || self.picking() || self.renaming.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
         let now = ctx.input(|i| i.time);
@@ -1517,6 +1544,25 @@ impl VideoView {
                     }
                     if ui.button("Import Media…").on_hover_text("Pictures, sound files and recordings for the Media Bin").clicked() {
                         ed.services.request_import();
+                        ui.close();
+                    }
+                    if ed.services.has_paths()
+                        && ui
+                            .button("Add a Recording…")
+                            .on_hover_text("Other recordings added to this video as tracks of their own, at its end: cut and arrange them like its own")
+                            .clicked()
+                    {
+                        ed.services.request_add_recordings();
+                        ui.close();
+                    }
+                    if ed.services.can_record_more()
+                        && ui
+                            .add_enabled(self.path.is_some(), egui::Button::new("Record More"))
+                            .on_hover_text("A new Video Production recording, added to this video at its end when it stops")
+                            .on_disabled_hover_text("Only a video saved in a file can have more recorded into it")
+                            .clicked()
+                    {
+                        self.record_more(ed, &ctx);
                         ui.close();
                     }
                     if ed.services.has_paths()
@@ -1894,6 +1940,17 @@ impl VideoView {
                     if button(ui, Icon::Callout, "Transcript", "Transcript", tip, self.transcript_open, true, true).clicked() {
                         self.transcript_open = !self.transcript_open;
                     }
+                    if ed.services.can_record_more() {
+                        divider(ui);
+                        let tip = if self.path.is_some() {
+                            "Record more with Video Production: when it stops, it's added to this video at its end, its sources picked"
+                        } else {
+                            "Only a video saved in a file can have more recorded into it"
+                        };
+                        if button(ui, Icon::Record, "Record More", "Record More", tip, false, self.path.is_some(), true).clicked() {
+                            self.record_more(ed, &ctx);
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
                         let tip = "Choose where the video goes, what it's made as and whether its captions go with it (Ctrl+E)";
@@ -1941,6 +1998,12 @@ impl VideoView {
                     }
                     if !self.rec.finished {
                         ui.label(small("This recording stopped early: it's what was saved".to_string()));
+                    }
+                    if !self.missing.is_empty() {
+                        let which = self.missing.join(", ");
+                        ui.label(RichText::new(format!("Not found: {which} (black and silent)")).size(12.0).color(t.danger)).on_hover_text(
+                            "A recording this video plays from isn't where it was: put it back beside the video, and open the video again",
+                        );
                     }
                     if !self.cues.is_empty() {
                         ui.label(small(format!("{} caption lines", self.cues.len())));
@@ -2902,7 +2965,7 @@ impl VideoView {
     fn header(&mut self, ed: &mut Editor, ui: &mut Ui, row: Rect, i: usize, track: &Track) {
         let t = Tokens::get(ui.ctx());
         let ctx = ui.ctx().clone();
-        let kind_name = self.rec.stream(track.stream).map(|s| s.kind.label()).unwrap_or("Track");
+        let kind_name = track.kind.label();
         let name = self.session.timeline.track_label(i, &self.rec);
         ui.painter().rect_filled(Rect::from_min_size(row.min, vec2(4.0, row.height())), 0.0, kind_colour(track.kind));
         let painter = ui.painter_at(row);
@@ -2929,7 +2992,7 @@ impl VideoView {
         // Locked, played alone: at the right of its second line.
         self.track_toggles(ed, ui, Rect::from_min_max(pos2(row.min.x, row.min.y + 22.0), pos2(row.max.x - 4.0, row.min.y + 42.0)), i, track);
         if track.kind.is_video() {
-            let device = self.rec.stream(track.stream).map(|s| s.name.clone()).unwrap_or_default();
+            let device = self.stream_of(track).map(|s| s.name.clone()).unwrap_or_default();
             if !device.is_empty() && device != kind_name && device != name {
                 painter.text(row.min + vec2(42.0, 25.0), egui::Align2::LEFT_TOP, device, egui::FontId::proportional(11.0), t.muted);
             }
@@ -3185,14 +3248,18 @@ impl VideoView {
         if !self.rename_box(ed, ui, target, Some(place)) {
             let resp = ui.interact(place, ui.id().with(("header-name", format!("{target:?}"))), Sense::click());
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, name));
-            ui.painter_at(place).text(
-                pos2(place.min.x + 4.0, place.center().y),
-                egui::Align2::LEFT_CENTER,
-                name,
-                egui::FontId::proportional(13.0),
-                colour,
-            );
-            if resp.on_hover_text("Double-click to rename it").double_clicked() {
+            // On one line inside its place, ending in "…" when it's longer (another recording's
+            // tracks say which it is).
+            let mut job = egui::text::LayoutJob::single_section(name.to_string(), egui::TextFormat::simple(egui::FontId::proportional(13.0), colour));
+            job.wrap = egui::text::TextWrapping {
+                max_width: (place.width() - 6.0).max(8.0),
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            ui.painter_at(place).galley(pos2(place.min.x + 4.0, place.center().y - galley.size().y / 2.0), galley, colour);
+            if resp.on_hover_text(format!("{name}. Double-click to rename it")).double_clicked() {
                 self.start_rename(target, name, false);
             }
         }
@@ -3755,7 +3822,7 @@ impl VideoView {
                         }
                         painter.rect_filled(r, 4.0, colour.gamma_multiply(0.35));
                         painter.rect_stroke(r, 4.0, Stroke::new(1.0, colour), StrokeKind::Inside);
-                        if let Some(peaks) = self.waves.get(&track.stream) {
+                        if let Some(peaks) = self.wave_of(track) {
                             let mid = r.center().y;
                             let half = r.height() / 2.0 - 3.0;
                             let (x0, x1) = (r.min.x.max(lane.min.x) as i32, r.max.x.min(lane.max.x) as i32);
@@ -4492,6 +4559,7 @@ pub fn show(ed: &mut Editor, ui: &mut Ui) {
     v.preview(ed, ui);
     v.export_windows(ed, &ctx);
     v.batch_window(ed, &ctx);
+    v.sources_window(ed, &ctx);
     // Something else was opened meanwhile (from the strip): this one's edits are written first.
     if ed.video_epoch == epoch && ed.video.is_none() {
         ed.video = Some(v);

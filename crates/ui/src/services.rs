@@ -36,6 +36,8 @@ pub enum DialogResult {
     SaveTo(String),
     /// Files to bring into the video editor's media bin (paths; they're read where they are).
     Import(Vec<String>),
+    /// Video recordings to add to the video open, as tracks of their own (paths).
+    AddRecordings(Vec<String>),
     /// Video or sound files to transcribe (paths).
     Transcribe(Vec<String>),
     /// A subtitle file (`.srt`, `.vtt`) to bring into the video editor as captions, read.
@@ -450,6 +452,22 @@ pub trait Services {
     /// Asks for files to bring into the video editor's media bin (pictures, sound, recordings);
     /// the answer comes through [`Services::poll_dialog`] as [`DialogResult::Import`].
     fn request_import(&self) {}
+
+    /// Asks for video recordings (`.sgvideo`) to add to the video open as tracks of their own; the
+    /// answer comes through [`Services::poll_dialog`] as [`DialogResult::AddRecordings`].
+    fn request_add_recordings(&self) {}
+
+    /// Whether Record More can start a recording here (a capture service on the desktop).
+    fn can_record_more(&self) -> bool {
+        false
+    }
+
+    /// Record More: asks the capture service for a new Video Production recording, the way the
+    /// recorder is normally started; when it ends, the service hands it to the video editor to be
+    /// added to the video `into` (its file).
+    fn record_more(&self, _into: &str) -> Result<(), String> {
+        Err("recording is done by the ScreenGrabCraft capture service on the desktop".to_string())
+    }
 
     /// Starts reading a file for the media bin (on a thread of the host's).
     fn load_media(&self, _path: &str) -> Result<screengrabcraft_media::media_store::MediaJob, String> {

@@ -69,6 +69,7 @@ fn own_thumbnail(t: &OwnTemplate) -> Option<Raster> {
         pointer_paths: Vec::new(),
         camera_full: Vec::new(),
         cameras: Vec::new(),
+        sources: Default::default(),
     };
     tl.use_template(t, 0).ok()?;
     layer_draw::draw_layers(&mut pic, &tl, &layer_draw::NoMedia, busiest(t), &mut Default::default(), &mut Default::default());

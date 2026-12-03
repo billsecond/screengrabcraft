@@ -196,6 +196,7 @@ fn template_frame(t: &layers::Template, w: u32, h: u32, at: u64, texts: &mut lay
         pointer_paths: Vec::new(),
         camera_full: Vec::new(),
         cameras: Vec::new(),
+        sources: Default::default(),
     };
     tl.place(t.item.clone(), None, 0).ok()?;
     layer_draw::draw_layers(&mut pic, &tl, &layer_draw::NoMedia, at.min(t.item.len.saturating_sub(1)), texts, &mut Default::default());
@@ -1425,7 +1426,7 @@ impl VideoView {
         let src = tl.source_time(i, self.playhead)?;
         let n = tl.pointer_paths.iter().position(|p| p.from <= src && src <= p.to)?;
         let path = tl.pointer_paths.get(n)?;
-        let s = self.rec.stream(tl.tracks.get(i)?.stream)?;
+        let s = self.stream_of(tl.tracks.get(i)?)?;
         let (vw, vh) = (self.composer.width as f32, self.composer.height as f32);
         let f = pic.width() / vw.max(1.0);
         let on = |x: f32, y: f32| {
@@ -1503,11 +1504,11 @@ impl VideoView {
     fn camera_place_of(&self, i: usize) -> Option<(f32, f32, f32, f32)> {
         let tl = &self.session.timeline;
         let track = tl.tracks.get(i)?;
-        let on_something = tl.find(StreamKind::Screen).is_some() || tl.main_camera() != Some(i);
+        let on_something = tl.find(StreamKind::Screen).is_some() || !tl.is_lead_camera(i);
         if track.muted || !on_something {
             return None;
         }
-        let s = self.rec.stream(track.stream)?;
+        let s = self.stream_of(track)?;
         let aspect = s.width as f32 / s.height.max(1) as f32;
         let layout = tl.camera_layout(i)?;
         Some(screengrabcraft_media::compose::camera_rect(&layout, aspect, self.composer.width as f32, self.composer.height as f32))

@@ -372,6 +372,9 @@ pub struct Editor {
     /// The recording being read is fresh from the service: it follows the pointer by itself once
     /// it's shown (Settings, Recording).
     pub(crate) follow_pending: bool,
+    /// Recordings to add to a video once it's open (Record More's, handed back for a video that
+    /// wasn't open then): the video's file, and theirs.
+    pub(crate) add_after_open: Option<(String, Vec<String>)>,
     pub(crate) toast: Option<(String, f64, bool)>,
     /// The last file of the editor's kind, to be opened again once the window is up.
     pub(crate) reopen: crate::reopen::Reopen,
@@ -517,6 +520,7 @@ impl Editor {
             egui_fonts: std::collections::HashSet::new(),
             opening_video: None,
             follow_pending: false,
+            add_after_open: None,
             toast: None,
             reopen: Default::default(),
             thumbs: std::collections::HashMap::new(),
@@ -870,10 +874,26 @@ impl Editor {
         if let Some(mut old) = self.video.take() {
             old.save_now(self, ctx);
         }
+        // Never edited: opened for the first time.
+        let fresh = rec.timeline.is_none();
         let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("Video").to_string();
         let mut view = crate::video::VideoView::with_waves(rec, waves, path.clone(), stem);
         if captions_coming {
             view.expect_captions(ctx.input(|i| i.time));
+        }
+        // The other recordings it plays from, read again; the first time a new recording of
+        // several cameras or microphones opens, which of them are in the video is asked.
+        view.read_sources(self, ctx);
+        if fresh && path.is_some() {
+            view.pick_own_sources();
+        }
+        // Recordings waiting to be added to it (Record More's, handed back while it wasn't open).
+        if let Some((project, files)) = self.add_after_open.take() {
+            if path.as_deref().is_some_and(|p| same_path(p, &project)) {
+                view.add_recording_files(self, ctx, &files, false);
+            } else {
+                self.add_after_open = Some((project, files));
+            }
         }
         self.video = Some(view);
         self.video_path = path.clone();
@@ -909,6 +929,34 @@ impl Editor {
                 Err(why) => log::info!("the new recording doesn't follow the pointer by itself: {why}"),
             }
         }
+    }
+
+    /// Recordings handed back to be added to the video `project` (Record More's): added to it if
+    /// it's open (through the window that picks their sources), else it's opened first (what's
+    /// open saved) and they're added once it is. A project that isn't a recording, or isn't there
+    /// any more, leaves them to open on their own.
+    pub fn add_recordings_to(&mut self, ctx: &egui::Context, project: &str, files: &[String]) {
+        let files: Vec<String> = files.iter().take(8).cloned().collect();
+        if files.is_empty() {
+            return;
+        }
+        let open = self.video.as_ref().and_then(|v| v.path.as_deref()).is_some_and(|p| same_path(p, project));
+        if open {
+            if let Some(mut v) = self.video.take() {
+                v.add_recording_files(self, ctx, &files, false);
+                self.video = Some(v);
+            }
+            return;
+        }
+        if !is_recording_path(project) || !self.services.file_exists(project) {
+            self.error(ctx, format!("{} isn't there any more: the new recording opens on its own", file_name(project)));
+            for f in &files {
+                self.open_path(ctx, f);
+            }
+            return;
+        }
+        self.add_after_open = Some((project.to_string(), files));
+        self.open_path(ctx, project);
     }
 
     /// The service says captions are being made for the recording just handed over: the video
@@ -1453,6 +1501,13 @@ impl Editor {
                     self.video = Some(v);
                 }
             }
+            // Into the video open, as tracks of their own.
+            DialogResult::AddRecordings(paths) => {
+                if let Some(mut v) = self.video.take() {
+                    v.add_recording_files(self, ctx, &paths, false);
+                    self.video = Some(v);
+                }
+            }
             // Where Batch Changes' one PDF goes: the batch starts.
             DialogResult::SaveTo(path) if self.batch.as_ref().is_some_and(|b| b.asking) => self.batch_pdf_to(ctx, Some(path)),
             DialogResult::Cancelled if self.batch.as_ref().is_some_and(|b| b.asking) => self.batch_pdf_to(ctx, None),
@@ -1536,13 +1591,20 @@ impl Editor {
         self.reopen_step(ctx);
         self.poll_transcripts(ctx);
         let mut dropped: Vec<egui::DroppedFileHandle> = ctx.input(|i| i.raw.dropped_files.clone());
-        // Onto the video editor: into its media bin, every one of them.
+        // Onto the video editor: into its media bin, every one of them; a recording is offered as
+        // tracks of their own (or the media bin, as before).
         if !dropped.is_empty()
             && let Some(mut v) = self.video.take()
         {
             let paths: Vec<String> = dropped.iter().filter(|f| f.path().is_absolute()).map(|f| f.path().to_string_lossy().to_string()).collect();
             if !paths.is_empty() {
-                v.import_paths(self, ctx, &paths);
+                let (recordings, media): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| is_recording_path(p));
+                if !media.is_empty() {
+                    v.import_paths(self, ctx, &media);
+                }
+                if !recordings.is_empty() {
+                    v.add_recording_files(self, ctx, &recordings, true);
+                }
                 dropped.clear();
             }
             self.video = Some(v);
@@ -2857,6 +2919,16 @@ pub fn sibling_project(picture: &str) -> String {
 
 pub fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path).to_string()
+}
+
+/// Whether two paths name the same file, as written: either way of slash, and (a Windows path,
+/// with its drive) whatever the case of its letters.
+pub fn same_path(a: &str, b: &str) -> bool {
+    let norm = |p: &str| {
+        let p = p.trim().replace('\\', "/");
+        if p.as_bytes().get(1) == Some(&b':') { p.to_lowercase() } else { p }
+    };
+    norm(a) == norm(b)
 }
 
 /// Whether a path is a video recording (`.sgvideo`).

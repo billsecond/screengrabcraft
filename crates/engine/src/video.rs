@@ -4,6 +4,7 @@
 //! Times in parameters are microseconds; tracks and clips are counted from 0.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use screengrabcraft_media::recording::Recording;
 use screengrabcraft_media::timeline::{CameraShape, Corner, EditError, MAX_CAMERA_BORDER, Timeline};
@@ -28,8 +29,14 @@ pub struct VideoSession {
     pub timeline: Timeline,
     /// The recording as made, for going back to it.
     original: Timeline,
-    /// How long each track's recording is, in µs (trims stop there).
-    sources: BTreeMap<u8, u64>,
+    /// How long each track's recording is, in µs (trims stop there), by its recording (0: the
+    /// video's own) and stream.
+    sources: BTreeMap<(u32, u8), u64>,
+    /// The other recordings' pointers (those added, and those of the video read again), by
+    /// recording: what zooms and the camera that follows the pointer follow there.
+    others: BTreeMap<u32, Pointing>,
+    /// Recordings the host has read to be added (`video.addRecording`), by the path it gave.
+    offered: Vec<(String, Arc<Recording>)>,
     undo: Vec<(String, Timeline)>,
     redo: Vec<(String, Timeline)>,
     /// A drag under way: its label and the timeline before it.
@@ -55,6 +62,49 @@ pub struct VideoSession {
     /// How wide the video is for its height (its screen's, else its camera's; 16:9 without).
     aspect: f32,
 }
+
+/// A recording's pointer, as zooms follow it: its clicks (its own time, shares of its screen),
+/// where it was while it showed (its own time, its screen's pixels), and its screen's size.
+#[derive(Clone, Debug, Default)]
+struct Pointing {
+    clicks: Vec<screengrabcraft_media::zoom::ClickAt>,
+    way: Vec<(u64, f32, f32)>,
+    screen_px: (f32, f32),
+}
+
+impl Pointing {
+    fn of(rec: &Recording) -> Pointing {
+        let screen =
+            rec.header.streams.iter().find(|s| s.kind == screengrabcraft_media::recording::StreamKind::Screen && s.width > 0 && s.height > 0);
+        let clicks = screen
+            .map(|s| {
+                let (w, h) = (s.width as f32, s.height as f32);
+                rec.pointer.clicks().iter().take(100_000).map(|c| screengrabcraft_media::zoom::ClickAt { t: c.t, x: c.x / w, y: c.y / h }).collect()
+            })
+            .unwrap_or_default();
+        let mut way: Vec<(u64, f32, f32)> = Vec::new();
+        for p in rec.pointer.samples().iter().filter(|p| p.flags & screengrabcraft_media::pointer::SHOWING != 0) {
+            if way.last().is_none_or(|l| p.t >= l.0.saturating_add(30_000)) && way.len() < 400_000 {
+                way.push((p.t, p.x, p.y));
+            }
+        }
+        let screen_px = screen.map_or((0.0, 0.0), |s| (s.width as f32, s.height as f32));
+        Pointing { clicks, way, screen_px }
+    }
+
+    fn has_pointer(&self) -> bool {
+        !self.way.is_empty() && self.screen_px.0 >= 1.0 && self.screen_px.1 >= 1.0
+    }
+
+    /// Its way as shares of its screen.
+    fn shares(&self) -> Vec<screengrabcraft_media::zoom::PointerAt> {
+        let (w, h) = self.screen_px;
+        self.way.iter().map(|&(t, x, y)| screengrabcraft_media::zoom::PointerAt { t, x: x / w, y: y / h }).collect()
+    }
+}
+
+/// The most recordings the host may have read to be added, waiting.
+const MAX_OFFERED: usize = 8;
 
 /// Measures how loud track `n` of these edits plays (dB of the full scale), before its volume.
 pub type Measure = Box<dyn Fn(&Timeline, usize) -> Option<f32> + Send + Sync>;
@@ -99,31 +149,21 @@ impl VideoSession {
     pub fn new(rec: &Recording) -> VideoSession {
         let original = Timeline::new(rec);
         let timeline = rec.timeline.clone().unwrap_or_else(|| original.clone());
-        let sources = rec.header.streams.iter().map(|s| (s.id, rec.stream_duration(s.id))).collect();
+        let sources = rec.header.streams.iter().map(|s| ((0, s.id), rec.stream_duration(s.id))).collect();
         let heard = rec.captions.as_ref().map(|c| c.cues.clone()).unwrap_or_default();
         let picture = |kind| rec.header.streams.iter().find(|s| s.kind == kind && s.width > 0 && s.height > 0);
         let screen = picture(screengrabcraft_media::recording::StreamKind::Screen);
-        let clicks = screen
-            .map(|s| {
-                let (w, h) = (s.width as f32, s.height as f32);
-                rec.pointer.clicks().iter().take(100_000).map(|c| screengrabcraft_media::zoom::ClickAt { t: c.t, x: c.x / w, y: c.y / h }).collect()
-            })
-            .unwrap_or_default();
-        let mut way: Vec<(u64, f32, f32)> = Vec::new();
-        for p in rec.pointer.samples().iter().filter(|p| p.flags & screengrabcraft_media::pointer::SHOWING != 0) {
-            if way.last().is_none_or(|l| p.t >= l.0.saturating_add(30_000)) && way.len() < 400_000 {
-                way.push((p.t, p.x, p.y));
-            }
-        }
+        let Pointing { clicks, way, screen_px } = Pointing::of(rec);
         let aspect = screen
             .or_else(|| picture(screengrabcraft_media::recording::StreamKind::Camera))
             .map(|s| s.width as f32 / s.height as f32)
             .unwrap_or(16.0 / 9.0);
-        let screen_px = screen.map_or((0.0, 0.0), |s| (s.width as f32, s.height as f32));
         VideoSession {
             timeline,
             original,
             sources,
+            others: BTreeMap::new(),
+            offered: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             pending: None,
@@ -157,19 +197,68 @@ impl VideoSession {
         self.listen = Some(l);
     }
 
-    /// Whether the recording kept any clicks (for zooms that follow them).
+    /// Whether the recording (or another the video plays from) kept any clicks (for zooms that
+    /// follow them).
     pub fn has_clicks(&self) -> bool {
-        !self.clicks.is_empty()
+        !self.clicks.is_empty() || self.used_others().any(|p| !p.clicks.is_empty())
     }
 
-    /// Whether the recording kept where its pointer went (for a camera that follows it).
+    /// Whether the recording (or another the video plays from) kept where its pointer went (for
+    /// a camera that follows it).
     pub fn has_pointer(&self) -> bool {
-        !self.way.is_empty() && self.screen_px.0 >= 1.0 && self.screen_px.1 >= 1.0
+        (!self.way.is_empty() && self.screen_px.0 >= 1.0 && self.screen_px.1 >= 1.0) || self.used_others().any(Pointing::has_pointer)
+    }
+
+    /// The pointers of the other recordings the video plays from now.
+    fn used_others(&self) -> impl Iterator<Item = &Pointing> {
+        self.others.iter().filter(|(id, _)| self.timeline.sources.get(**id).is_some()).map(|(_, p)| p)
+    }
+
+    /// Every pointer the video plays from (its own recording's first), for following.
+    fn pointings(&self) -> Vec<(u32, Vec<screengrabcraft_media::zoom::PointerAt>, &[screengrabcraft_media::zoom::ClickAt])> {
+        let own = Pointing { clicks: Vec::new(), way: self.way.clone(), screen_px: self.screen_px };
+        let mut out = vec![(0, own.shares(), self.clicks.as_slice())];
+        for (id, p) in self.others.iter().filter(|(id, _)| self.timeline.sources.get(**id).is_some()) {
+            out.push((*id, p.shares(), p.clicks.as_slice()));
+        }
+        out
+    }
+
+    /// Another recording the video plays from, read by the host (when the video is opened again):
+    /// its tracks play from it, trims stop at its ends, and zooms follow its pointer. In the edits
+    /// to undo and redo too. False if it isn't one of the video's.
+    pub fn attach_source(&mut self, id: u32, rec: Arc<Recording>) -> bool {
+        let known = self.timeline.attach_source(id, rec.clone());
+        for (_, t) in self.undo.iter_mut().chain(self.redo.iter_mut()).chain(self.pending.iter_mut()) {
+            t.attach_source(id, rec.clone());
+        }
+        if known {
+            self.learn_source(id, &rec);
+        }
+        known
+    }
+
+    /// What's known of another recording: its tracks' lengths, its pointer.
+    fn learn_source(&mut self, id: u32, rec: &Recording) {
+        for s in &rec.header.streams {
+            self.sources.insert((id, s.id), rec.stream_duration(s.id));
+        }
+        self.others.insert(id, Pointing::of(rec));
+    }
+
+    /// A recording the host has read, to be added to the video by `video.addRecording` with this
+    /// `path` (as it's to be kept: see [`screengrabcraft_media::sources::stored_path`]).
+    pub fn offer_recording(&mut self, path: &str, rec: Arc<Recording>) {
+        self.offered.retain(|(p, _)| p != path);
+        if self.offered.len() >= MAX_OFFERED {
+            self.offered.remove(0);
+        }
+        self.offered.push((path.to_string(), rec));
     }
 
     /// How long the recording is (µs): its longest track.
     fn longest(&self) -> u64 {
-        self.sources.values().copied().max().unwrap_or(0)
+        self.sources.iter().filter(|((s, _), _)| *s == 0).map(|(_, v)| *v).max().unwrap_or(0)
     }
 
     /// Changes with every edit (for knowing when to save or redraw).
@@ -179,7 +268,7 @@ impl VideoSession {
 
     /// How long a track's recording is.
     pub fn source_len(&self, track: usize) -> u64 {
-        self.timeline.tracks.get(track).and_then(|t| self.sources.get(&t.stream)).copied().unwrap_or(0)
+        self.timeline.tracks.get(track).and_then(|t| self.sources.get(&(t.source, t.stream))).copied().unwrap_or(0)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -732,6 +821,45 @@ fn add_media(s: &mut VideoSession, p: &Value) -> Result<Value> {
     Ok(json!({"id": id}))
 }
 
+/// A list of a recording's streams (`key`), if one is given: each 0 to 255, at most 64.
+fn streams(p: &Value, key: &str) -> Result<Option<Vec<u8>>> {
+    let bad = || EngineError::Params(format!("`{key}` is a list of the recording's tracks (their numbers, 0 to 255)"));
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) if a.len() <= 64 => {
+            a.iter().map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or_else(bad)).collect::<Result<Vec<u8>>>().map(Some)
+        }
+        Some(_) => Err(bad()),
+    }
+}
+
+/// Another recording, read by the host, added as tracks of their own (see
+/// [`screengrabcraft_media::timeline::Timeline::add_recording`]).
+fn add_recording(s: &mut VideoSession, p: &Value) -> Result<Value> {
+    let path = text(p, "path")?
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| EngineError::Params("`path` is the recording's file, as the host read it".to_string()))?;
+    let rec = s
+        .offered
+        .iter()
+        .find(|(k, _)| *k == path)
+        .map(|(_, r)| r.clone())
+        .ok_or_else(|| EngineError::Params("that recording hasn't been read: open it to add it".to_string()))?;
+    let at = if p.get("at").is_some_and(|v| !v.is_null()) { int(p, "at")? } else { s.timeline.length() };
+    let (chosen, off) = (streams(p, "streams")?, streams(p, "off")?.unwrap_or_default());
+    let (id, tracks) = s.timeline.add_recording(&path, rec.clone(), at, chosen.as_deref(), &off).map_err(edit_err)?;
+    s.learn_source(id, &rec);
+    Ok(json!({"source": id, "tracks": tracks, "at": at.min(u64::MAX / 4), "length": s.timeline.length()}))
+}
+
+/// Which of a recording's sources are in the video: the others' tracks hidden or muted.
+fn show_sources(s: &mut VideoSession, p: &Value) -> Result<Value> {
+    let source = if p.get("source").is_some_and(|v| !v.is_null()) { id(p, "source")? } else { 0 };
+    let on = streams(p, "on")?.ok_or_else(|| EngineError::Params("`on` is a list of the tracks to show and hear (their numbers)".to_string()))?;
+    let n = s.timeline.show_streams(source, &on).map_err(edit_err)?;
+    Ok(json!({"tracks": n}))
+}
+
 fn remove_media(s: &mut VideoSession, p: &Value) -> Result<Value> {
     s.timeline.remove_media(id(p, "id")?).map_err(edit_err)?;
     Ok(json!({}))
@@ -1102,11 +1230,16 @@ fn screen_frame(s: &mut VideoSession, p: &Value) -> Result<Value> {
 /// Zooms that follow the recording's clicks, put on a layer of their own: ordinary zooms.
 fn zoom_on_clicks(s: &mut VideoSession, p: &Value) -> Result<Value> {
     use screengrabcraft_media::zoom;
-    if s.clicks.is_empty() {
+    if !s.has_clicks() {
         return Err(EngineError::Params("this recording kept no clicks to zoom on".to_string()));
     }
     let share = number(p, "share")?.unwrap_or(0.5).clamp(zoom::MIN_SHARE, 0.9);
-    let zooms = zoom::follow_clicks(&s.timeline, &s.clicks, share);
+    // Every recording's clicks, where its screen shows them.
+    let zooms = {
+        let all = s.pointings();
+        let pointing: Vec<zoom::Pointing<'_>> = all.iter().map(|(id, _, clicks)| zoom::Pointing { source: *id, way: &[], clicks }).collect();
+        zoom::follow_clicks_of(&s.timeline, &pointing, share)
+    };
     if zooms.is_empty() {
         return Err(EngineError::Params("every click is already zoomed on, or cut out of the video".to_string()));
     }
@@ -1147,9 +1280,12 @@ fn follow_pointer(s: &mut VideoSession, p: &Value) -> Result<Value> {
         }
     }
     s.timeline.layers.retain(|l| !(mine(l) && l.items.is_empty() && Some(l.id) != reuse));
-    let (w, h) = s.screen_px;
-    let way: Vec<zoom::PointerAt> = s.way.iter().map(|&(t, x, y)| zoom::PointerAt { t, x: x / w, y: y / h }).collect();
-    let zooms = zoom::follow_pointer(&s.timeline, &way, &s.clicks, zoom::Follow { zoom: close, smooth });
+    // Every recording's pointer, where its screen plays.
+    let zooms = {
+        let all = s.pointings();
+        let pointing: Vec<zoom::Pointing<'_>> = all.iter().map(|(id, way, clicks)| zoom::Pointing { source: *id, way, clicks }).collect();
+        zoom::follow_pointer_of(&s.timeline, &pointing, zoom::Follow { zoom: close, smooth })
+    };
     if zooms.is_empty() {
         return Err(EngineError::Params("the pointer never settles or clicks anywhere to zoom in on (or zooms are there already)".to_string()));
     }
@@ -2136,6 +2272,18 @@ pub const VIDEO_COMMANDS: &[VideoCommand] = &[
     },
     VideoCommand { id: "video.removeMedia", label: "Remove Media", params: r#"{"id": n}: out of the bin, with its items"#, run: remove_media },
     VideoCommand {
+        id: "video.addRecording",
+        label: "Add a Recording",
+        params: r#"{"path": text, "at"?: µs, "streams"?: [n], "off"?: [n]}: another recording the host has read (by the path it gave) added to the video as tracks of their own, above the others: one clip each of all it recorded, from `at` (else the end of the video); only the tracks `streams` names (else every one), those in `off` hidden or muted. Gives {"source": n, "tracks": [n], "at": µs, "length": µs}"#,
+        run: add_recording,
+    },
+    VideoCommand {
+        id: "video.showSources",
+        label: "Pick the Sources",
+        params: r#"{"source"?: n, "on": [n]}: of a recording's tracks (0, or none: the video's own), those whose streams `on` names shown or heard, the rest hidden or muted (not taken away)"#,
+        run: show_sources,
+    },
+    VideoCommand {
         id: "video.place",
         label: "Add to the Timeline",
         params: r##"{"template": key | "media": id, "at": µs, "layer"?: id|"new", "title"?: text, "subtitle"?: text, "len"?: µs, "theme"?: {"main", "mark", "words": "#rrggbb", "font": "sans"|"slanted"|"mono"}}: where it fits, never over another (a library item in the theme's colours and face)"##,
@@ -2283,6 +2431,148 @@ mod tests {
 
     fn session() -> VideoSession {
         VideoSession::new(&recording())
+    }
+
+    /// Another take: 2 s of a blue screen, a microphone, two cameras; the pointer clicking at 1 s.
+    fn take() -> Arc<Recording> {
+        use screengrabcraft_media::pointer::{LEFT, SHOWING, Sample};
+        let streams = vec![
+            StreamInfo { id: 0, kind: StreamKind::Screen, name: String::new(), width: 16, height: 16, channels: 0 },
+            StreamInfo { id: 1, kind: StreamKind::Microphone, name: "Headset".into(), width: 0, height: 0, channels: 1 },
+            StreamInfo { id: 3, kind: StreamKind::Camera, name: "Webcam".into(), width: 16, height: 16, channels: 0 },
+            StreamInfo { id: 4, kind: StreamKind::Camera, name: "Desk camera".into(), width: 16, height: 16, channels: 0 },
+        ];
+        let mut w = RecordingWriter::new(Vec::new(), &Header { version: 1, created: String::new(), fps: 10, streams }).unwrap();
+        let jpeg =
+            screengrabcraft_render::encode(&Raster::filled(16, 16, Color::WHITE).unwrap(), screengrabcraft_model::ImageFormat::Jpeg, 90).unwrap();
+        for t in 0..20u64 {
+            w.video_frame(0, t * 100_000, &Raster::filled(16, 16, Color::rgb(0, 0, 200)).unwrap()).unwrap();
+            w.audio(1, t * 4800, &vec![300; 4800]).unwrap();
+            w.jpeg_frame(3, t * 100_000, &jpeg).unwrap();
+            w.jpeg_frame(4, t * 100_000, &jpeg).unwrap();
+            w.pointer(&Sample { t: t * 100_000, x: 4.0, y: 4.0, flags: SHOWING | if t == 10 { LEFT } else { 0 }, shape: 0 }).unwrap();
+        }
+        Arc::new(Recording::open(Box::new(w.finish(2_000_000).unwrap())).unwrap())
+    }
+
+    #[test]
+    fn a_recording_is_added_at_the_end_as_tracks_of_its_own_in_one_undo_step() {
+        let mut s = session();
+        assert!(!s.has_clicks());
+        assert!(s.execute("video.addRecording", &json!({"path": "Take 2.sgvideo"})).is_err(), "not read yet");
+        s.offer_recording("Take 2.sgvideo", take());
+        let r = s.execute("video.addRecording", &json!({"path": "Take 2.sgvideo"})).unwrap();
+        assert_eq!((r["source"].as_u64(), r["at"].as_u64(), r["length"].as_u64()), (Some(1), Some(5_000_000), Some(7_000_000)));
+        assert_eq!(r["tracks"], json!([0, 1, 2, 3]));
+        assert_eq!(s.undo_label(), Some("Add a Recording"));
+        assert_eq!(s.timeline.tracks.len(), 6);
+        assert!(s.timeline.tracks[..4].iter().all(|t| t.source == 1 && t.clips.len() == 1 && t.clips[0].at == 5_000_000));
+        // Its first camera sits where the first camera does; its second in a corner of its own.
+        assert!(s.timeline.is_lead_camera(2) && !s.timeline.is_lead_camera(3));
+        assert!(s.timeline.cameras.iter().any(|c| c.source == 1 && c.stream == 4));
+        // Trims stop at its own ends; its clicks are there to zoom on.
+        assert_eq!(s.source_len(0), 2_000_000);
+        s.execute("video.trimEnd", &json!({"track": 0, "clip": 0, "to": 9_000_000})).unwrap();
+        assert_eq!(s.timeline.tracks[0].clips[0].end(), 7_000_000);
+        assert!(s.has_clicks() && s.has_pointer());
+        let z = s.execute("video.zoomOnClicks", &json!({})).unwrap();
+        assert_eq!(z["zooms"], json!(1));
+        let zoom = &s.timeline.layers.last().unwrap().items[0];
+        assert!(zoom.at <= 6_000_000 && 6_000_000 < zoom.end(), "its click, a second into it: {} {}", zoom.at, zoom.end());
+        // Cut across both: one edit, both tracks closed up.
+        s.execute("video.cut", &json!({"from": 4_000_000, "to": 6_000_000})).unwrap();
+        assert_eq!(s.timeline.length(), 5_000_000);
+        assert_eq!(s.timeline.source_time(0, 4_000_000), Some(1_000_000));
+        // Undone step by step: gone with one undo of its own.
+        for _ in 0..4 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(s.timeline.tracks.len(), 2);
+        assert!(s.timeline.sources.is_empty() && !s.has_clicks());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.timeline.length(), 7_000_000);
+        assert!(s.timeline.sources.recording(1).is_some(), "it plays again at once");
+        // Where it's put, and which of its sources.
+        let mut s = session();
+        s.offer_recording("Take 2.sgvideo", take());
+        let r = s.execute("video.addRecording", &json!({"path": "Take 2.sgvideo", "at": 1_000_000, "streams": [0, 1], "off": [1]})).unwrap();
+        assert_eq!(r["tracks"], json!([0, 1]));
+        assert!(!s.timeline.tracks[0].muted && s.timeline.tracks[1].muted);
+        assert_eq!(s.timeline.tracks[0].clips[0].at, 1_000_000);
+        s.execute("video.showSources", &json!({"source": 1, "on": [1]})).unwrap();
+        assert!(s.timeline.tracks[0].muted && !s.timeline.tracks[1].muted);
+        s.execute("video.showSources", &json!({"on": [0]})).unwrap();
+        assert!(!s.timeline.tracks[2].muted && s.timeline.tracks[3].muted, "the video's own: its screen shown, its microphone muted");
+        assert_eq!(s.undo_label(), Some("Pick the Sources"));
+    }
+
+    #[test]
+    fn hostile_parameters_to_add_a_recording_are_errors_and_change_nothing() {
+        let mut s = session();
+        s.offer_recording("Take 2.sgvideo", take());
+        let before = s.timeline.clone();
+        for p in [
+            json!({}),
+            json!(null),
+            json!([1, 2]),
+            json!({"path": 7}),
+            json!({"path": ""}),
+            json!({"path": "   "}),
+            json!({"path": "Other.sgvideo"}),
+            json!({"path": "Take 2.sgvideo", "at": -1}),
+            json!({"path": "Take 2.sgvideo", "at": "end"}),
+            json!({"path": "Take 2.sgvideo", "streams": "all"}),
+            json!({"path": "Take 2.sgvideo", "streams": [256]}),
+            json!({"path": "Take 2.sgvideo", "streams": [-1]}),
+            json!({"path": "Take 2.sgvideo", "streams": [9]}),
+            json!({"path": "Take 2.sgvideo", "streams": []}),
+            json!({"path": "Take 2.sgvideo", "streams": vec![0; 1000]}),
+            json!({"path": "Take 2.sgvideo", "off": {"a": 1}}),
+            json!({"path": "Take 2.sgvideo", "off": [1.5]}),
+            json!({"path": "Take 2.sgvideo".repeat(10_000)}),
+        ] {
+            match s.execute("video.addRecording", &p) {
+                Err(EngineError::Panicked(id)) => panic!("{id} panicked on {p}"),
+                Err(_) => assert_eq!(s.timeline, before, "{p}"),
+                Ok(v) => panic!("{p} was taken: {v}"),
+            }
+        }
+        // Junk numbers are kept in range, not refused.
+        assert!(s.execute("video.addRecording", &json!({"path": "Take 2.sgvideo", "at": 1e300})).is_ok());
+        assert!(s.timeline.length() <= u64::MAX / 2);
+        for p in [json!({}), json!({"on": "x"}), json!({"on": [0], "source": 99}), json!({"on": [0], "source": -2}), json!({"on": [300]})] {
+            assert!(s.execute("video.showSources", &p).is_err(), "{p}");
+        }
+        // As many as a video can have, then no more.
+        let mut s = session();
+        s.offer_recording("t.sgvideo", take());
+        let mut n = 0;
+        while s.execute("video.addRecording", &json!({"path": "t.sgvideo"})).is_ok() {
+            n += 1;
+            assert!(n <= screengrabcraft_media::sources::MAX_SOURCES);
+        }
+        assert!(s.timeline.tracks.len() <= screengrabcraft_media::timeline::MAX_TRACKS);
+    }
+
+    #[test]
+    fn a_videos_other_recordings_read_again_play_and_are_followed() {
+        let first = recording();
+        let mut s = VideoSession::new(&first);
+        s.offer_recording("Take 2.sgvideo", take());
+        s.execute("video.addRecording", &json!({"path": "Take 2.sgvideo"})).unwrap();
+        // Saved in the recording's edits, then opened again: the other recording isn't read yet.
+        let saved: Timeline = serde_json::from_value(serde_json::to_value(&s.timeline).unwrap()).unwrap();
+        let mut again = VideoSession::new(&first);
+        again.timeline = saved.checked(&first);
+        assert_eq!(again.timeline.sources.unread().len(), 1);
+        assert_eq!(again.source_len(0), 0, "not known until it's read");
+        assert!(!again.has_clicks());
+        // Read by the host: it plays, trims stop at its end, its clicks are there.
+        assert!(again.attach_source(1, take()));
+        assert!(!again.attach_source(5, take()), "not one of the video's");
+        assert_eq!(again.source_len(0), 2_000_000);
+        assert!(again.has_clicks());
+        assert!(again.timeline.sources.unread().is_empty());
     }
 
     #[test]
