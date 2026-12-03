@@ -4106,6 +4106,67 @@ fn the_pointer_is_hidden_for_a_stretch_and_what_moves_is_blurred_from_the_panel(
 }
 
 #[test]
+fn the_video_follows_the_pointer_from_the_library_the_edit_menu_and_its_zooms_panel() {
+    use screengrabcraft_media::layers::{Layer, What};
+    let mut ed = Editor::new(Box::new(NoServices), EditorSettings::default());
+    ed.open_file(&egui::Context::default(), OpenedFile { name: "Pointer.sgvideo".into(), path: None, bytes: recording_with_pointer() });
+    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+        |ui, ed: &mut Editor| {
+            let ctx = ui.ctx().clone();
+            ed.logic(&ctx);
+            ed.ui(ui);
+        },
+        ed,
+    );
+    h.run_steps(3);
+    let mine = |h: &Harness<'_, Editor>| -> Vec<Layer> {
+        h.state().video.as_ref().unwrap().session.timeline.layers.iter().filter(|l| l.name == "Follows the Pointer").cloned().collect()
+    };
+    let closest = |l: &Layer| l.items.iter().flat_map(|i| i.keys.iter()).map(|k| k.place.w).fold(1.0, f32::min);
+    // The Library's Zoom and Pan section: how close and how smooth, then made (it clicked at 2 s).
+    h.get_by_label("Zoom and Pan").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("How close").is_some() && h.query_by_label("How smooth").is_some());
+    h.state_mut().video.as_mut().unwrap().follow_close = 2.0;
+    h.get_by_label("Follow the Pointer").click();
+    h.run_steps(3);
+    let made = mine(&h);
+    assert_eq!(made.len(), 1);
+    assert!(!made[0].items.is_empty() && made[0].items.iter().all(|i| matches!(i.what, What::Zoom) && i.follow));
+    assert!((closest(&made[0]) - 0.5).abs() < 0.01, "{}", closest(&made[0]));
+    h.state_mut().video.as_mut().unwrap().playhead = 2_500_000;
+    h.run_steps(3);
+    shot(&mut h, "video-follow-pointer");
+    // From the Edit menu, as close as it was at first: made again in its place.
+    h.get_by_label("Zoom and Pan").click();
+    h.run_steps(2);
+    h.state_mut().video.as_mut().unwrap().follow_close = 1.5;
+    h.get_by_label("Edit").click();
+    h.run_steps(2);
+    h.get_by_label("Follow the Pointer").click();
+    h.run_steps(3);
+    let again = mine(&h);
+    assert_eq!((again.len(), again[0].id), (1, made[0].id));
+    assert!((closest(&again[0]) - 1.0 / 1.5).abs() < 0.01, "{}", closest(&again[0]));
+    // One of its zooms chosen: its panel says what made it, and makes it again from there.
+    let first = again[0].items[0].id;
+    h.state_mut().video.as_mut().unwrap().item = Some((again[0].id, first));
+    h.run_steps(3);
+    scroll_side_panel_to(&mut h, "Follow the Pointer Again");
+    h.state_mut().video.as_mut().unwrap().follow_close = 3.0;
+    h.get_by_label("Follow the Pointer Again").click();
+    h.run_steps(3);
+    let third = mine(&h);
+    assert_eq!(third.len(), 1);
+    assert!((closest(&third[0]) - 1.0 / 3.0).abs() < 0.01, "{}", closest(&third[0]));
+    // A recording without a pointer: greyed out.
+    let mut h = media_harness(MediaHost::default());
+    h.get_by_label("Zoom and Pan").click();
+    h.run_steps(3);
+    assert!(egui_kittest::kittest::NodeT::accesskit_node(&h.get_by_label("Follow the Pointer")).is_disabled());
+}
+
+#[test]
 fn zooms_follow_the_clicks_from_the_library_and_the_pictures_are_put_in_turn() {
     use crate::services::DialogResult;
     use screengrabcraft_media::layers::What;

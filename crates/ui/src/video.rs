@@ -314,6 +314,9 @@ pub struct VideoView {
     /// around the playhead.
     /// What the library is searched for (its cards with these words in their names).
     pub lib_search: String,
+    /// Follow the Pointer's settings: how close it goes in (times larger) and how smoothly.
+    pub follow_close: f32,
+    pub follow_smooth: f32,
     zoom_ask: Option<f32>,
     /// Where on the timeline the right button was pressed (µs), and on what: its menu is about them.
     menu: Option<(u64, Spot)>,
@@ -629,6 +632,8 @@ impl VideoView {
             full_pointer: None,
             full_moved: 0.0,
             lib_search: String::new(),
+            follow_close: 1.5,
+            follow_smooth: 0.5,
             zoom_ask: None,
             menu: None,
             transcript_open: false,
@@ -1668,6 +1673,15 @@ impl VideoView {
                         .clicked()
                     {
                         self.zoom_on_clicks(ed, &ctx);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(self.session.has_pointer(), egui::Button::new("Follow the Pointer"))
+                        .on_hover_text("The video follows the pointer as a camera would (as close and as smoothly as the Library's Zoom and Pan says); made again, it's replaced")
+                        .on_disabled_hover_text("This recording kept no pointer")
+                        .clicked()
+                    {
+                        self.follow_pointer(ed, &ctx);
                         ui.close();
                     }
                     let what = if self.item.is_some() {
