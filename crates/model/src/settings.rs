@@ -791,6 +791,63 @@ pub const HOTKEYS_VERSION: u32 = 1;
 /// they can make it.
 pub const SCROLLING_LONGEST: u32 = 30_000;
 pub const SCROLLING_SHORTEST: u32 = 1_000;
+
+/// Which way the page of a scrolling capture goes: one way all along, or any way, the picture
+/// following however it's scrolled (down, then right across a wide sheet, and back again).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScrollDirection {
+    /// Down the page: what a scrolling capture always did.
+    #[default]
+    Down,
+    /// Up the page, from its bottom.
+    Up,
+    /// Right across a wide page, from its left edge.
+    Right,
+    /// Left across a wide page, from its right edge.
+    Left,
+    /// Whichever way it's scrolled, one way at a time.
+    Any,
+}
+
+impl ScrollDirection {
+    /// In the order they're offered.
+    pub const ALL: [ScrollDirection; 5] =
+        [ScrollDirection::Down, ScrollDirection::Up, ScrollDirection::Right, ScrollDirection::Left, ScrollDirection::Any];
+
+    /// As a choice shows it.
+    pub fn label(self) -> &'static str {
+        match self {
+            ScrollDirection::Down => "Down",
+            ScrollDirection::Up => "Up",
+            ScrollDirection::Right => "Right",
+            ScrollDirection::Left => "Left",
+            ScrollDirection::Any => "Any way",
+        }
+    }
+
+    /// As it's written on a command line (`down`, `up`, `right`, `left`, `any`).
+    pub fn word(self) -> &'static str {
+        match self {
+            ScrollDirection::Down => "down",
+            ScrollDirection::Up => "up",
+            ScrollDirection::Right => "right",
+            ScrollDirection::Left => "left",
+            ScrollDirection::Any => "any",
+        }
+    }
+
+    /// From its [`word`](ScrollDirection::word), any case, or none.
+    pub fn from_word(word: &str) -> Option<ScrollDirection> {
+        let w = word.trim();
+        ScrollDirection::ALL.into_iter().find(|d| d.word().eq_ignore_ascii_case(w))
+    }
+
+    /// Whether it goes across the page (right or left) rather than along it.
+    pub fn sideways(self) -> bool {
+        matches!(self, ScrollDirection::Right | ScrollDirection::Left)
+    }
+}
 /// The longest countdown before a recording, in seconds.
 pub const RECORD_COUNTDOWN_MAX: u32 = 10;
 
@@ -1120,8 +1177,12 @@ pub struct Settings {
     /// the page (where the system lets it: elsewhere, or off, the owner scrolls). On by default.
     #[serde(default = "on")]
     pub scroll_by_itself: bool,
-    /// The longest a scrolling capture's picture gets, in pixels.
+    /// The longest a scrolling capture's picture gets, in pixels (its longer side, when it goes
+    /// any way).
     pub scrolling_longest: u32,
+    /// Which way a scrolling capture's page goes. A file from before it existed (or with a way
+    /// this version doesn't know) gets the default, down: what it always did.
+    pub scroll_direction: ScrollDirection,
     /// Captures of the owner's own making, in the order they're listed. One that can't be read is
     /// let go, not the others.
     #[serde(deserialize_with = "readable")]
@@ -1177,6 +1238,7 @@ impl Default for Settings {
             record_countdown: 3,
             scroll_by_itself: true,
             scrolling_longest: SCROLLING_LONGEST,
+            scroll_direction: ScrollDirection::Down,
             presets: Vec::new(),
             timed: crate::timed::TimedCaptures::default(),
             other_folders: Vec::new(),
@@ -2075,6 +2137,38 @@ mod tests {
         assert!(!off.check_updates);
         assert_eq!(Settings::from_json(&serde_json::to_string(&off).unwrap()), off);
         assert!(Settings::from_json(r#"{"checkUpdates":"sometimes"}"#).check_updates, "unreadable: the default");
+    }
+
+    #[test]
+    fn a_scrolling_capture_goes_down_unless_the_owner_chose_another_way() {
+        assert_eq!(Settings::default().scroll_direction, ScrollDirection::Down);
+        // A file from before the setting existed reads as before, the rest of it kept.
+        let old = r#"{"scrollByItself":false,"scrollingLongest":5000,"welcomed":true}"#;
+        let s = Settings::from_json(old);
+        assert_eq!(s.scroll_direction, ScrollDirection::Down);
+        assert!(!s.scroll_by_itself && s.welcomed);
+        assert_eq!(s.scrolling_longest, 5000);
+        assert_eq!(serde_json::from_str::<Settings>(old).unwrap().scroll_direction, ScrollDirection::Down);
+        // Each way is kept, and read back.
+        for d in ScrollDirection::ALL {
+            let s = Settings { scroll_direction: d, ..Settings::default() };
+            let text = serde_json::to_string(&s).unwrap();
+            assert!(text.contains(&format!(r#""scrollDirection":"{}""#, d.word())), "{text}");
+            assert_eq!(Settings::from_json(&text).scroll_direction, d);
+            assert_eq!(ScrollDirection::from_word(d.word()), Some(d));
+            assert_eq!(ScrollDirection::from_word(&d.word().to_uppercase()), Some(d));
+        }
+        // A way this version doesn't know, or not a way at all: down, and nothing else lost.
+        for bad in [r#""diagonal""#, "7", "null", r#"{"up":true}"#] {
+            let s = Settings::from_json(&format!(r#"{{"scrollDirection":{bad},"scrollingLongest":4000}}"#));
+            assert_eq!(s.scroll_direction, ScrollDirection::Down, "{bad}");
+            assert_eq!(s.scrolling_longest, 4000, "{bad}");
+        }
+        for word in ["", "sideways", "down-ish", "\u{0}"] {
+            assert_eq!(ScrollDirection::from_word(word), None, "{word:?}");
+        }
+        assert!(ScrollDirection::Right.sideways() && ScrollDirection::Left.sideways());
+        assert!(!ScrollDirection::Down.sideways() && !ScrollDirection::Up.sideways() && !ScrollDirection::Any.sideways());
     }
 
     #[test]

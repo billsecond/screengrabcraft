@@ -276,12 +276,66 @@ fn the_default_has_a_button_only_when_no_other_does_the_same() {
 #[test]
 fn a_screen_narrower_than_the_capture_bar_is_no_trouble() {
     use crate::overlay::{Outcome, Purpose};
-    use screengrabcraft_model::IRect;
+    use screengrabcraft_model::{IRect, ScrollDirection};
     // Placing the bar with `clamp` would panic here, losing the frozen screen.
     for purpose in [Purpose::Picture, Purpose::Gif, Purpose::Scrolling] {
-        let h = overlay_with_bar(200, 90, IRect::new(10, 10, 100, 40), purpose);
+        let mut h = overlay_with_bar(200, 90, IRect::new(10, 10, 100, 40), purpose);
+        assert!(matches!(h.state().outcome(), Outcome::Pending));
+        // With the row of ways a scrolling capture's bar is wider and taller still.
+        h.state_mut().scroll_direction = Some(ScrollDirection::Any);
+        h.run_steps(2);
         assert!(matches!(h.state().outcome(), Outcome::Pending));
     }
+}
+
+/// A scrolling capture's bar asks which way the page goes, the way set already picked; another
+/// is picked with a click, the words inside each choice and the bar on the screen, and Start
+/// still starts it.
+#[test]
+fn a_scrolling_capture_bar_asks_which_way_the_page_goes() {
+    use crate::overlay::{Action, Outcome, Purpose};
+    use screengrabcraft_model::{IRect, ScrollDirection};
+    let mut h = overlay_with_bar(800, 600, IRect::new(100, 100, 300, 200), Purpose::Scrolling);
+    assert!(h.query_by_label("Any way").is_none(), "not asked unless the service asks");
+    h.state_mut().scroll_direction = Some(ScrollDirection::Down);
+    h.run_steps(2);
+    let start = h.get_by_label("Start scrolling capture").rect();
+    let mut chips = Vec::new();
+    for d in ScrollDirection::ALL {
+        let r = h.get_by_label(d.label()).rect();
+        assert!(r.height() >= 24.0 && r.width() >= 48.0, "{d:?} {r:?}");
+        assert!(r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= 800.0 && r.max.y <= 600.0, "{d:?} on screen: {r:?}");
+        assert!(r.max.y <= start.min.y, "{d:?} above the buttons: {r:?} {start:?}");
+        // Its words fit inside it.
+        let font = crate::widgets::strong_font(&h.ctx, 14.0);
+        let words = h.ctx.fonts_mut(|f| f.layout_no_wrap(d.label().to_string(), font, egui::Color32::WHITE).size().x);
+        assert!(words + 8.0 <= r.width(), "{d:?}: {words} in {r:?}");
+        chips.push(r);
+    }
+    for pair in chips.windows(2) {
+        assert!(pair[0].max.x <= pair[1].min.x, "side by side, not over each other: {pair:?}");
+    }
+    h.get_by_label("Right").click();
+    h.run_steps(2);
+    assert_eq!(h.state().scroll_direction, Some(ScrollDirection::Right));
+    assert_eq!(*h.state().outcome(), Outcome::Pending, "picking a way doesn't start it");
+    if let Ok(dir) = std::env::var("SGC_SHOTS")
+        && let Ok(img) = h.render()
+    {
+        let _ = img.save(format!("{dir}/overlay-scrolling-ways.png"));
+    }
+    h.get_by_label("Start scrolling capture").click();
+    h.run_steps(3);
+    match h.state().outcome() {
+        Outcome::Chosen { action, .. } => assert_eq!(*action, Action::Start),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(h.state().scroll_direction, Some(ScrollDirection::Right), "the way picked goes with it");
+    // A GIF's bar never asks.
+    let mut gif = overlay_with_bar(800, 600, IRect::new(100, 100, 300, 200), Purpose::Gif);
+    gif.state_mut().scroll_direction = Some(ScrollDirection::Down);
+    gif.run_steps(2);
+    assert!(gif.query_by_label("Any way").is_none());
 }
 
 /// A host whose clipboard holds a picture.

@@ -446,23 +446,42 @@ fn after_tab(svc: &mut Service, ui: &mut Ui) {
     }
 }
 
-/// How a scrolling capture goes: by itself (where the system lets it, `can`), and how long its
-/// picture may get.
+/// How a scrolling capture goes: which way the page scrolls, by itself (where the system lets it,
+/// `can`), and how long its picture may get.
 fn scrolling_options(ui: &mut Ui, s: &mut screengrabcraft_model::Settings, can: bool) {
+    use screengrabcraft_model::ScrollDirection;
     let t = Tokens::get(ui.ctx());
     ui.label(RichText::new("Scrolling Capture").strong());
+    ui.horizontal_wrapped(|ui| {
+        ui.label("The page scrolls");
+        for d in ScrollDirection::ALL {
+            ui.selectable_value(&mut s.scroll_direction, d, d.label());
+        }
+    });
     ui.add_enabled_ui(can, |ui| {
         let mut on = s.scroll_by_itself && can;
         if ui.checkbox(&mut on, "Scroll the page by itself").on_disabled_hover_text(screengrabcraft_capture::scroll::UNSUPPORTED).changed() {
             s.scroll_by_itself = on;
         }
     });
-    let how = if can && s.scroll_by_itself {
-        "It turns the mouse wheel over the area and stops at the end of the page. Where the page doesn't move, you scroll it and press Done."
-    } else {
-        "You scroll the page yourself and press Done."
+    let how = match (can && s.scroll_by_itself, s.scroll_direction) {
+        (true, ScrollDirection::Any) => "It scrolls down by itself to the end of the page. Then you scroll on, any way you like, and press Done.",
+        (true, _) => {
+            "It turns the mouse wheel over the area and stops at the end of the page. Where the page doesn't move, you scroll it and press Done."
+        }
+        (false, ScrollDirection::Any) => "You scroll the page any way you like, one way at a time, and press Done.",
+        (false, _) => "You scroll the page yourself and press Done.",
     };
     ui.label(RichText::new(how).size(12.0).color(t.muted));
+    let start = match s.scroll_direction {
+        ScrollDirection::Up => Some("Start with the bottom of the page in the area."),
+        ScrollDirection::Right => Some("Start with the left edge of the page in the area."),
+        ScrollDirection::Left => Some("Start with the right edge of the page in the area."),
+        ScrollDirection::Down | ScrollDirection::Any => None,
+    };
+    if let Some(start) = start {
+        ui.label(RichText::new(start).size(12.0).color(t.muted));
+    }
     ui.horizontal(|ui| {
         ui.label("Longest picture");
         let range = screengrabcraft_model::settings::SCROLLING_SHORTEST..=screengrabcraft_model::MAX_SIDE;
@@ -1394,7 +1413,7 @@ mod tests {
     #[test]
     fn scrolling_by_itself_is_a_setting_greyed_out_where_it_cant_be() {
         for can in [true, false] {
-            let mut h = Harness::builder().with_size(vec2(560.0, 200.0)).build_ui_state(
+            let mut h = Harness::builder().with_size(vec2(560.0, 240.0)).build_ui_state(
                 move |ui, s: &mut screengrabcraft_model::Settings| {
                     screengrabcraft_ui::theme::apply(ui.ctx(), Theme::Light);
                     egui::CentralPanel::default().show(ui, |ui| scrolling_options(ui, s, can));
@@ -1420,6 +1439,45 @@ mod tests {
                 let _ = img.save(format!("{dir}/home-scrolling-{can}.png"));
             }
         }
+    }
+
+    /// The page of a scrolling capture goes down unless the owner picks another way: up, right,
+    /// left, or any way, each saying what it does.
+    #[test]
+    fn a_scrolling_capture_goes_the_way_the_owner_picks() {
+        use screengrabcraft_model::ScrollDirection::{self, Any, Down, Left, Right, Up};
+        let mut h = Harness::builder().with_size(vec2(560.0, 240.0)).build_ui_state(
+            |ui, s: &mut screengrabcraft_model::Settings| {
+                screengrabcraft_ui::theme::apply(ui.ctx(), Theme::Light);
+                egui::CentralPanel::default().show(ui, |ui| scrolling_options(ui, s, true));
+            },
+            screengrabcraft_model::Settings::default(),
+        );
+        h.run_steps(2);
+        assert_eq!(h.state().scroll_direction, Down, "down by default");
+        for d in [Right, Left, Up, Any, Down] {
+            h.get_by_label(d.label()).click();
+            h.run_steps(2);
+            assert_eq!(h.state().scroll_direction, d);
+        }
+        for d in ScrollDirection::ALL {
+            let r = h.get_by_label(d.label()).rect();
+            assert!(r.min.x >= 0.0 && r.max.x <= 560.0, "{d:?} on the page: {r:?}");
+        }
+        h.get_by_label("Right").click();
+        h.run_steps(2);
+        h.get_by_label("Start with the left edge of the page in the area.");
+        h.get_by_label("Any way").click();
+        h.run_steps(2);
+        h.get_by_label_contains("Then you scroll on, any way you like");
+        if let Ok(dir) = std::env::var("SGC_SHOTS")
+            && let Ok(img) = h.render()
+        {
+            let _ = img.save(format!("{dir}/home-scrolling-any.png"));
+        }
+        h.get_by_label("Scroll the page by itself").click();
+        h.run_steps(2);
+        h.get_by_label("You scroll the page any way you like, one way at a time, and press Done.");
     }
 
     #[test]
