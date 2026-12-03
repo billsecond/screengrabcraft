@@ -555,6 +555,9 @@ pub struct VideoOptions {
     pub camera_border_color: crate::Color,
     /// Video Production: captions of what's said, made on this computer after the recording.
     pub captions: bool,
+    /// Video Production: the recording opens in the Video Editor following the pointer, zooming
+    /// in where it works and back out (Follow the Pointer, done by itself).
+    pub follow_pointer: bool,
     /// Video Production: the shortcuts pressed while recording kept, to show them on the video
     /// (never what's typed; Windows only for now).
     pub keys: bool,
@@ -587,6 +590,7 @@ impl Default for VideoOptions {
             camera_border: 0,
             camera_border_color: crate::Color::WHITE,
             captions: true,
+            follow_pointer: true,
             keys: true,
             more_microphones: Vec::new(),
             more_cameras: Vec::new(),
@@ -639,6 +643,7 @@ impl VideoOptions {
             camera_border: 0,
             camera_border_color: crate::Color::WHITE,
             captions: true,
+            follow_pointer: true,
             keys: true,
             more_microphones: Vec::new(),
             more_cameras: Vec::new(),

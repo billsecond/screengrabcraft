@@ -97,6 +97,13 @@ fn brought_back(args: &[String], minimized: bool, standby: bool) -> bool {
     standby || !minimized || !args.iter().any(|a| a == launch::FROM_CAPTURE)
 }
 
+/// Whether what's handed over (`args`) is a recording fresh from the capture service, which then
+/// follows the pointer by itself (when Settings, Recording says so). A recording the owner opens
+/// is left as it was.
+fn follows_the_pointer(args: &[String]) -> bool {
+    args.iter().any(|a| a == launch::FROM_CAPTURE) && args.iter().any(|a| !a.starts_with("--") && a.to_ascii_lowercase().ends_with(".sgvideo"))
+}
+
 /// Whether the window opens again what it last had open as it comes to the owner with `args`:
 /// when it's given nothing to open (the Start menu, the tray's Open Editor, a desktop icon) and
 /// nothing is open in it (`fresh`: it has just started, or was kept ready out of sight). A
@@ -338,6 +345,9 @@ impl eframe::App for App {
             if args.iter().any(|a| a == launch::CAPTIONS_COMING) {
                 self.editor.expect_captions(ctx.input(|i| i.time));
             }
+            if follows_the_pointer(&args) {
+                self.editor.follow_new_recording();
+            }
             if args.iter().any(|a| !a.starts_with("--")) {
                 log::info!("opened what was handed over in {} ms", t.elapsed().as_millis());
             }
@@ -550,6 +560,9 @@ fn main() -> std::process::ExitCode {
             if coming {
                 editor.expect_captions(0.0);
             }
+            if follows_the_pointer(&args) {
+                editor.follow_new_recording();
+            }
             log::info!("start: editor ready after {} ms", started.elapsed().as_millis());
             if standby {
                 log::info!("kept ready out of sight for the next capture");
@@ -665,6 +678,18 @@ fn simplify(p: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A recording handed over fresh from the service follows the pointer by itself; a picture
+    /// capture, or a recording the owner opens, doesn't.
+    #[test]
+    fn only_a_recording_fresh_from_the_service_follows_the_pointer_by_itself() {
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert!(follows_the_pointer(&launch::capture_args(&s(&["C:/v/Recording.sgvideo"]))));
+        assert!(follows_the_pointer(&launch::video_args(&launch::capture_args(&s(&[launch::CAPTIONS_COMING, "a.SGVIDEO"])))));
+        assert!(!follows_the_pointer(&s(&["C:/v/Recording.sgvideo"])), "opened by the owner");
+        assert!(!follows_the_pointer(&launch::capture_args(&s(&["shot.png"]))), "a picture");
+        assert!(!follows_the_pointer(&launch::capture_args(&[])));
+    }
 
     #[test]
     fn the_video_editors_icon_is_the_editors_with_a_play_mark() {
