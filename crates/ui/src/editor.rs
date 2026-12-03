@@ -369,6 +369,9 @@ pub struct Editor {
     pub transcripts: crate::transcribe::Transcripts,
     /// A recording being read on a thread of its own.
     pub(crate) opening_video: Option<OpeningVideo>,
+    /// The recording being read is fresh from the service: it follows the pointer by itself once
+    /// it's shown (Settings, Recording).
+    pub(crate) follow_pending: bool,
     pub(crate) toast: Option<(String, f64, bool)>,
     /// The last file of the editor's kind, to be opened again once the window is up.
     pub(crate) reopen: crate::reopen::Reopen,
@@ -513,6 +516,7 @@ impl Editor {
             font_list: None,
             egui_fonts: std::collections::HashSet::new(),
             opening_video: None,
+            follow_pending: false,
             toast: None,
             reopen: Default::default(),
             thumbs: std::collections::HashMap::new(),
@@ -878,6 +882,32 @@ impl Editor {
         if let Some(p) = &path {
             self.remember_file(p);
             self.services.save_settings(&self.settings);
+        }
+        if std::mem::take(&mut self.follow_pending) {
+            self.follow_by_itself();
+        }
+    }
+
+    /// The recording just handed over by the service, fresh from recording, follows the pointer by
+    /// itself when Settings, Recording says so: the video zooms in where the pointer works and
+    /// back out, as Follow the Pointer does (one step to undo). Being read still, once it's shown.
+    pub fn follow_new_recording(&mut self) {
+        if self.opening_video.is_some() {
+            self.follow_pending = true;
+        } else {
+            self.follow_by_itself();
+        }
+    }
+
+    fn follow_by_itself(&mut self) {
+        if !self.services.auto_follow() {
+            return;
+        }
+        if let Some(v) = self.video.as_mut() {
+            match v.follow_by_itself() {
+                Ok(()) => log::info!("the new recording follows the pointer by itself"),
+                Err(why) => log::info!("the new recording doesn't follow the pointer by itself: {why}"),
+            }
         }
     }
 

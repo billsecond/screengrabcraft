@@ -4307,6 +4307,51 @@ fn the_pointer_is_hidden_for_a_stretch_and_what_moves_is_blurred_from_the_panel(
     shot(&mut h, "video-motion-blur");
 }
 
+/// A host whose Settings, Recording says whether new recordings follow the pointer by themselves.
+struct FollowHost(bool);
+
+impl crate::services::Services for FollowHost {
+    fn auto_follow(&self) -> bool {
+        self.0
+    }
+}
+
+/// The owner: "it should do the zooming automatically". A recording fresh from the service
+/// follows the pointer by itself (one step to undo); one the owner opens is left as it was, and
+/// so is every recording when the setting is off, or one already zoomed.
+#[test]
+fn a_new_recording_follows_the_pointer_by_itself() {
+    let followed =
+        |ed: &Editor| ed.video.as_ref().unwrap().session.timeline.layers.iter().any(|l| l.name == "Follows the Pointer" && !l.items.is_empty());
+    let open = |on: bool| {
+        let mut ed = Editor::new(Box::new(FollowHost(on)), EditorSettings::default());
+        ed.open_file(&egui::Context::default(), OpenedFile { name: "Pointer.sgvideo".into(), path: None, bytes: recording_with_pointer() });
+        ed
+    };
+    // Fresh from the service, with the setting on: zoomed, and one undo takes it away.
+    let mut ed = open(true);
+    ed.follow_new_recording();
+    assert!(followed(&ed), "a new recording follows the pointer by itself");
+    ed.video.as_mut().unwrap().session.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(!followed(&ed), "undone in one step");
+    // Asked again (handed over twice): it isn't made twice over zooms there already.
+    let mut ed = open(true);
+    ed.follow_new_recording();
+    ed.follow_new_recording();
+    assert_eq!(ed.video.as_ref().unwrap().session.timeline.layers.iter().filter(|l| l.name == "Follows the Pointer").count(), 1);
+    // Opened by the owner, or with the setting off: as it was.
+    assert!(!followed(&open(true)));
+    let mut off = open(false);
+    off.follow_new_recording();
+    assert!(!followed(&off), "the setting off");
+    // Still being read when it's handed over: once it's shown.
+    let mut ed = Editor::new(Box::new(FollowHost(true)), EditorSettings::default());
+    ed.follow_pending = true;
+    ed.open_file(&egui::Context::default(), OpenedFile { name: "Pointer.sgvideo".into(), path: None, bytes: recording_with_pointer() });
+    assert!(followed(&ed), "followed once it was shown");
+    assert!(!ed.follow_pending);
+}
+
 #[test]
 fn the_video_follows_the_pointer_from_the_library_the_edit_menu_and_its_zooms_panel() {
     use screengrabcraft_media::layers::{Layer, What};

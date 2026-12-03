@@ -1064,6 +1064,15 @@ fn video_tab(svc: &mut Service, home: &mut Home, ui: &mut Ui) {
     ui.add_space(4.0);
     sources(ui, "production", &mut s.production, d, true);
     ui.add_space(4.0);
+    ui.checkbox(&mut s.production.follow_pointer, "Zoom in on the pointer automatically");
+    ui.label(
+        RichText::new(
+            "Each recording opens in the Video Editor following the pointer: it zooms in smoothly where you work and back out when you move far or rest. Undo takes it away, and Follow the Pointer in the Library sets how close.",
+        )
+        .size(12.0)
+        .color(t.muted),
+    );
+    ui.add_space(4.0);
     ui.checkbox(&mut s.production.captions, "Transcribe recordings automatically");
     ui.label(
         RichText::new(
