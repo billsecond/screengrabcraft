@@ -1,3 +1,9 @@
+## What's new in 0.1.67
+
+### Fixed
+
+- **A callout points where you start drawing it:** press on what the callout is about and drag to where its words should go. The tail's tip stays where you pressed, and the box comes out where you let go, whichever way you drag (Shift turns the tail in steps of 45°). A click still drops a callout pointing at the click. And a drag too short to draw anything now counts as a click with every tool, instead of doing nothing.
+
 ## What's new in 0.1.66
 
 ### Video
