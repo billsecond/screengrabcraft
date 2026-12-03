@@ -50,6 +50,8 @@ pub struct VideoSession {
     /// Where the recording's pointer was while it showed (its own time, the screen's pixels), a
     /// sample every 30 ms or so: what a redrawn path of it starts from.
     way: Vec<(u64, f32, f32)>,
+    /// The screen's size (pixels; none without one): what the pointer's way is a share of.
+    screen_px: (f32, f32),
     /// How wide the video is for its height (its screen's, else its camera's; 16:9 without).
     aspect: f32,
 }
@@ -117,6 +119,7 @@ impl VideoSession {
             .or_else(|| picture(screengrabcraft_media::recording::StreamKind::Camera))
             .map(|s| s.width as f32 / s.height as f32)
             .unwrap_or(16.0 / 9.0);
+        let screen_px = screen.map_or((0.0, 0.0), |s| (s.width as f32, s.height as f32));
         VideoSession {
             timeline,
             original,
@@ -131,6 +134,7 @@ impl VideoSession {
             listen: None,
             clicks,
             way,
+            screen_px,
             aspect,
         }
     }
@@ -156,6 +160,11 @@ impl VideoSession {
     /// Whether the recording kept any clicks (for zooms that follow them).
     pub fn has_clicks(&self) -> bool {
         !self.clicks.is_empty()
+    }
+
+    /// Whether the recording kept where its pointer went (for a camera that follows it).
+    pub fn has_pointer(&self) -> bool {
+        !self.way.is_empty() && self.screen_px.0 >= 1.0 && self.screen_px.1 >= 1.0
     }
 
     /// How long the recording is (µs): its longest track.
@@ -1114,6 +1123,49 @@ fn zoom_on_clicks(s: &mut VideoSession, p: &Value) -> Result<Value> {
     Ok(json!({"zooms": n, "layer": layer}))
 }
 
+/// The name of the layer the camera that follows the pointer is put on.
+pub const FOLLOW_LAYER: &str = "Follows the Pointer";
+
+/// The video follows the pointer as a camera would: zooms on a layer of their own (see
+/// [`screengrabcraft_media::zoom::follow_pointer`]). Made again, what was made before is replaced.
+fn follow_pointer(s: &mut VideoSession, p: &Value) -> Result<Value> {
+    use screengrabcraft_media::layers::{LayerKind, What};
+    use screengrabcraft_media::zoom;
+    if !s.has_pointer() {
+        return Err(EngineError::Params("this recording kept no pointer to follow".to_string()));
+    }
+    let (lo, hi) = (*zoom::FOLLOW_ZOOMS.start(), *zoom::FOLLOW_ZOOMS.end());
+    let close = number(p, "zoom")?.unwrap_or(1.5).clamp(lo, hi);
+    let smooth = number(p, "smooth")?.unwrap_or(0.5).clamp(0.0, 1.0);
+    // What it made before goes (its layer kept, in its place, if nothing else is on it).
+    let mine = |l: &screengrabcraft_media::layers::Layer| l.name == FOLLOW_LAYER && l.kind == LayerKind::Picture;
+    let mut reuse = None;
+    for l in s.timeline.layers.iter_mut().filter(|l| mine(l)) {
+        l.items.retain(|i| !(i.follow && matches!(i.what, What::Zoom)));
+        if l.items.is_empty() && reuse.is_none() {
+            reuse = Some(l.id);
+        }
+    }
+    s.timeline.layers.retain(|l| !(mine(l) && l.items.is_empty() && Some(l.id) != reuse));
+    let (w, h) = s.screen_px;
+    let way: Vec<zoom::PointerAt> = s.way.iter().map(|&(t, x, y)| zoom::PointerAt { t, x: x / w, y: y / h }).collect();
+    let zooms = zoom::follow_pointer(&s.timeline, &way, &s.clicks, zoom::Follow { zoom: close, smooth });
+    if zooms.is_empty() {
+        return Err(EngineError::Params("the pointer never settles or clicks anywhere to zoom in on (or zooms are there already)".to_string()));
+    }
+    let n = zooms.len();
+    let mut layer = reuse;
+    for z in zooms {
+        let at = z.at;
+        let (l, _) = s.timeline.place(z, layer, at).map_err(edit_err)?;
+        layer = Some(l);
+    }
+    if let Some(l) = layer {
+        let _ = s.timeline.set_layer(l, None, None, Some(FOLLOW_LAYER));
+    }
+    Ok(json!({"zooms": n, "layer": layer}))
+}
+
 /// Pictures of the media bin placed one after another on a layer of their own, each as large as
 /// fits the video, a few seconds each, faded from one to the next.
 fn pictures_in_turn(s: &mut VideoSession, p: &Value) -> Result<Value> {
@@ -1794,6 +1846,12 @@ pub const VIDEO_COMMANDS: &[VideoCommand] = &[
         label: "Zoom on the Clicks",
         params: r#"{"share"?: 0.1..0.9 of the screen shown}: zooms that follow the recording's clicks, on a layer of their own: one for each run of clicks near each other, in a little before the first and out a while after the last, touching ones panning from one to the next; ordinary zooms, to change or delete. None where a zoom is already"#,
         run: zoom_on_clicks,
+    },
+    VideoCommand {
+        id: "video.followPointer",
+        label: "Follow the Pointer",
+        params: r#"{"zoom"?: 1.1..4 times larger (1.5), "smooth"?: 0 brisk..1 gentle (0.5)}: the video follows the pointer as a camera would, on a layer of its own ("Follows the Pointer"): in where it settles or clicks, along with it slowly as the work moves on, out to the whole screen when it goes far or fast or rests a few seconds; every change eased, small moves left alone. Zooms marked as following the pointer (one or more for each time in, touching), to change or delete; none near another zoom. Made again, what it made before is replaced"#,
+        run: follow_pointer,
     },
     VideoCommand {
         id: "video.picturesInTurn",
@@ -3201,6 +3259,58 @@ mod layer_tests {
         assert!(s.execute("video.pointerAsRecorded", &json!({"path": 0})).is_err());
         // A recording without a pointer has nothing to redraw.
         assert!(session().execute("video.redrawPointer", &json!({"from": 0, "to": 1_000_000})).is_err());
+    }
+
+    #[test]
+    fn the_video_follows_the_pointer_on_a_layer_of_its_own_made_anew_in_one_undo_step() {
+        use screengrabcraft_media::layers::{Item, Layer, What};
+        use screengrabcraft_media::zoom::view_at;
+        let mut s = clicking();
+        assert!(s.has_pointer());
+        let made = s.execute("video.followPointer", &json!({})).unwrap();
+        assert_eq!(made["zooms"], 1, "{made}");
+        assert_eq!(s.undo_label(), Some("Follow the Pointer"));
+        let layer = s.timeline.layers.iter().find(|l| l.name == FOLLOW_LAYER).unwrap().clone();
+        assert!(layer.items.iter().all(|i| matches!(i.what, What::Zoom) && i.follow && i.keys.len() >= 2));
+        // In 1.5 times on the click at the top left; out (nearly all the way) once it has rested
+        // there a while; in again where it goes next, at the bottom right.
+        let v = view_at(&s.timeline, 4_500_000);
+        assert!((v.w - 1.0 / 1.5).abs() < 0.02 && v.x < 0.2 && v.y < 0.2, "{v:?}");
+        let widest = (7_000_000..8_500_000).step_by(20_000).map(|t| view_at(&s.timeline, t).w).fold(0.0, f32::max);
+        assert!(widest > 0.9, "{widest}");
+        let v = view_at(&s.timeline, 13_500_000);
+        assert!(v.w < 0.7 && v.x + v.w > 0.8 && v.y + v.h > 0.8, "{v:?}");
+        // Made again, closer and gentler: what it made before replaced, on the same layer, in one
+        // undo step.
+        let before = s.timeline.clone();
+        s.execute("video.followPointer", &json!({"zoom": 2.0, "smooth": 1.0})).unwrap();
+        let mine: Vec<&Layer> = s.timeline.layers.iter().filter(|l| l.name == FOLLOW_LAYER).collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].id, layer.id);
+        let closest = mine[0].items.iter().flat_map(|i| i.keys.iter()).map(|k| k.place.w).fold(1.0, f32::min);
+        assert!((closest - 0.5).abs() < 0.01, "{closest}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.timeline, before);
+        // Junk is refused and changes nothing; numbers past the ends are kept to them.
+        for bad in [json!({"zoom": "close"}), json!({"smooth": [1]}), json!({"zoom": null}), json!({"smooth": "gentle"})] {
+            assert!(s.execute("video.followPointer", &bad).is_err(), "{bad}");
+            assert_eq!(s.timeline, before);
+        }
+        s.execute("video.followPointer", &json!({"zoom": 1e300, "smooth": -1e300})).unwrap();
+        let closest = s.timeline.layers.iter().flat_map(|l| l.items.iter()).flat_map(|i| i.keys.iter()).map(|k| k.place.w).fold(1.0, f32::min);
+        assert!((closest - 0.25).abs() < 0.01, "{closest}");
+        // A zoom of the owner's own (on another layer): the camera keeps out of its way.
+        let mut own = clicking();
+        own.timeline.layers.push(Layer {
+            id: 50,
+            items: vec![Item { at: 11_000_000, len: 4_000_000, what: What::Zoom, ..Item::default() }],
+            ..Layer::default()
+        });
+        own.execute("video.followPointer", &json!({})).unwrap();
+        let mine = own.timeline.layers.iter().find(|l| l.name == FOLLOW_LAYER).unwrap();
+        assert!(mine.items.iter().all(|i| i.end() <= 11_000_000), "{:?}", mine.items);
+        // Nothing to follow without a pointer.
+        assert!(session().execute("video.followPointer", &json!({})).is_err());
     }
 
     #[test]

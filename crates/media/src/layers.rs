@@ -411,6 +411,11 @@ pub struct Item {
     /// at them, easing out of the first and into the last.
     #[serde(skip_serializing_if = "is_off")]
     pub path: bool,
+    /// A zoom whose keyframes are the way of a camera that follows the pointer (see
+    /// [`crate::zoom::follow_pointer`]): gone through as one smooth curve, on into the touching
+    /// zooms before and after that follow it too, never slowing to a stop at a keyframe.
+    #[serde(skip_serializing_if = "is_off")]
+    pub follow: bool,
 }
 
 /// How an item is framed on the picture: turned about its middle, and, a picture or a video, cut
@@ -676,6 +681,7 @@ impl Default for Item {
             silent: false,
             sound_only: false,
             path: false,
+            follow: false,
         }
     }
 }
@@ -696,6 +702,13 @@ impl Item {
     /// a path, it goes through the keyframes' places on a smooth curve without stopping at them,
     /// easing out of the first and into the last.
     pub fn place_at(&self, t: u64) -> Placement {
+        // A zoom that follows the pointer: along the camera's way, as the picture shows it.
+        if self.follow
+            && matches!(self.what, What::Zoom)
+            && let Some(p) = crate::zoom::follow_place(self, t)
+        {
+            return p;
+        }
         let d = t.saturating_sub(self.at);
         let k = self.keys.partition_point(|k| k.at <= d);
         match (k.checked_sub(1).and_then(|p| self.keys.get(p)), self.keys.get(k)) {
