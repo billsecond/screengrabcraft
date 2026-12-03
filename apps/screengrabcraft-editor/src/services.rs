@@ -656,6 +656,10 @@ impl Services for DesktopServices {
         store::load_settings().production.captions
     }
 
+    fn auto_follow(&self) -> bool {
+        store::load_settings().production.follow_pointer
+    }
+
     fn request_transcribe(&self) {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         let start = paths::captures_dir(&store::load_settings());

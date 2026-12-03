@@ -542,6 +542,12 @@ pub trait Services {
         false
     }
 
+    /// Whether a recording fresh from the service follows the pointer by itself (Settings,
+    /// Recording): zooms in where the pointer works, and back out.
+    fn auto_follow(&self) -> bool {
+        false
+    }
+
     /// Asks for pictures to make a new video of; the answer comes through
     /// [`Services::poll_dialog`] as [`DialogResult::PicturesVideo`].
     fn request_pictures_video(&self) {}

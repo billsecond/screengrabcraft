@@ -542,6 +542,21 @@ impl VideoView {
         }
     }
 
+    /// Follow the Pointer done by itself on a new recording, as the button does it: only when the
+    /// recording kept the pointer and has no zooms yet. Why not, for the log.
+    pub(crate) fn follow_by_itself(&mut self) -> Result<(), String> {
+        if !self.session.has_pointer() {
+            return Err("it kept no pointer".to_string());
+        }
+        if self.session.timeline.layers.iter().flat_map(|l| &l.items).any(|it| matches!(it.what, layers::What::Zoom)) {
+            return Err("it has zooms already".to_string());
+        }
+        self.session
+            .execute("video.followPointer", &json!({"zoom": self.follow_close, "smooth": self.follow_smooth}))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     /// Zooms made on the clicks; the layer they're on is shown.
     pub(super) fn zoom_on_clicks(&mut self, ed: &mut Editor, ctx: &egui::Context) {
         match self.session.execute("video.zoomOnClicks", &json!({})) {
