@@ -133,6 +133,21 @@ pub struct Registered {
     /// to F10 are other programs' the rest of the time).
     during: Vec<(HotKey, Target)>,
     pub problems: Vec<String>,
+    /// A bare Print Screen is a shortcut here, but Windows opens its own capture on it
+    /// (`screengrabcraft_desktop::print_screen`): registered, and never heard.
+    pub print_screen_kept: bool,
+}
+
+/// What the owner is told when Windows keeps Print Screen: the notice's two lines.
+pub const PRINT_SCREEN_KEPT: (&str, &str) = (
+    "Windows is keeping the Print Screen key",
+    "Turn off “Use the Print screen key to open screen capture” in Windows' keyboard settings (Settings, Shortcuts has a button).",
+);
+
+/// Whether a bare Print Screen among `active` goes unheard: `kept` is only asked when one is there.
+fn bare_print_screen_kept(active: &[(HotKey, Target)], kept: impl FnOnce() -> bool) -> bool {
+    let bare = HotKey::new(None, Code::PrintScreen);
+    active.iter().any(|(k, _)| *k == bare) && kept()
 }
 
 impl Registered {
@@ -145,7 +160,7 @@ impl Registered {
             }
         };
         let problems = if manager.is_none() { vec![no_shortcuts_text()] } else { Vec::new() };
-        Registered { manager, active: Vec::new(), during: Vec::new(), problems }
+        Registered { manager, active: Vec::new(), during: Vec::new(), problems, print_screen_kept: false }
     }
 
     /// Takes the recording's own shortcuts (Pause, Stop) while one runs, and gives them back
@@ -223,6 +238,11 @@ impl Registered {
             }
         }
         log::info!("{} global shortcut(s) registered", self.active.len());
+        self.print_screen_kept = bare_print_screen_kept(&self.active, screengrabcraft_desktop::print_screen::kept_by_windows);
+        if self.print_screen_kept {
+            log::warn!("Print Screen is registered, but Windows opens its own screen capture on it (its keyboard setting)");
+            self.problems.push("Print Screen opens Windows' own screen capture, not ScreenGrabCraft: turn off “Use the Print screen key to open screen capture” in Windows' keyboard settings.".to_string());
+        }
     }
 
     /// What a pressed shortcut is for.
@@ -257,6 +277,24 @@ fn no_shortcuts_text() -> String {
 mod tests {
     use super::*;
     use screengrabcraft_model::settings::KEYS;
+
+    #[test]
+    fn only_a_bare_print_screen_is_kept_by_windows() {
+        let t = Target::Editor;
+        let bare = (HotKey::new(None, Code::PrintScreen), t);
+        let alt = (HotKey::new(Some(Modifiers::ALT), Code::PrintScreen), t);
+        let f9 = (HotKey::new(None, Code::F9), t);
+        assert!(bare_print_screen_kept(&[alt, bare], || true));
+        assert!(!bare_print_screen_kept(&[alt, bare], || false));
+        // With no bare Print Screen, Windows' setting doesn't matter and isn't asked.
+        let mut asked = false;
+        assert!(!bare_print_screen_kept(&[alt, f9], || {
+            asked = true;
+            true
+        }));
+        assert!(!asked);
+        assert!(!bare_print_screen_kept(&[], || true));
+    }
 
     #[test]
     fn every_offered_key_has_a_code() {
