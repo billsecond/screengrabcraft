@@ -882,9 +882,15 @@ fn shortcuts_tab(svc: &mut Service, ui: &mut Ui) {
     }
     if cfg!(target_os = "windows") {
         ui.add_space(10.0);
-        ui.label(RichText::new("If Print Screen opens the Snipping Tool instead, turn off “Use the Print screen key to open screen capture” in Windows' keyboard settings.").size(12.0).color(t.muted));
+        if !svc.keys.print_screen_kept {
+            // When Windows has the key now, the problem above says so.
+            ui.label(RichText::new("If Print Screen opens the Snipping Tool instead, turn off “Use the Print screen key to open screen capture” in Windows' keyboard settings.").size(12.0).color(t.muted));
+        }
         if widgets::button(ui, "Open Windows keyboard settings").clicked() {
-            let _ = launch::open_url("ms-settings:easeofaccess-keyboard");
+            let _ = launch::open_url(screengrabcraft_desktop::print_screen::SETTINGS_URL);
+        }
+        if svc.keys.print_screen_kept && widgets::button(ui, "Check again").clicked() {
+            svc.apply_settings();
         }
     }
     if !svc.keys.available() || std::env::var_os("WAYLAND_DISPLAY").is_some() {

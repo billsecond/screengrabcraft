@@ -232,6 +232,11 @@ fn main() -> ExitCode {
                 let wanted: Vec<String> = args.iter().filter(|a| a.as_str() != "--tray").cloned().collect();
                 svc.guard_args(&wanted);
             }
+            if svc.keys.print_screen_kept {
+                // Said at every start while it's so: the key the owner reaches for does nothing here.
+                let (text, detail) = hotkeys::PRINT_SCREEN_KEPT;
+                svc.notify(text, detail, None, None, true);
+            }
             Ok(Box::new(App(svc)))
         }),
     );

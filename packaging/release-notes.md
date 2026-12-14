@@ -1,3 +1,18 @@
+## What's new in 0.1.70
+
+### Capture
+
+- **Told when Windows keeps Print Screen:** Windows 11 opens its own screen capture on the Print Screen key unless "Use the Print screen key to open screen capture" is turned off, so a fresh install's Print Screen did nothing in ScreenGrabCraft. When Print Screen is one of your shortcuts and Windows has it, ScreenGrabCraft now says so when it starts, and Settings, Shortcuts shows it with a button to Windows' keyboard settings and Check Again.
+
+### Editor
+
+- **The Recent strip scrolls with the mouse wheel:** each notch over the strip moves it one capture along, down for older and up for newer. It moved a fraction of a capture before, so it seemed not to scroll.
+- **Bigger or smaller thumbnails:** drag the strip's top edge up for bigger thumbnails or down for smaller ones. It's remembered, and a double click puts it back.
+
+### Fixed
+
+- **Clues when a capture doesn't reach the clipboard:** on some computers a capture is now and then copied and yet not there when you paste. The log (`service.log` in `%APPDATA%\ScreenGrabCraft\logs`) now notes each shortcut pressed, and for 15 seconds after a copy, each change to the clipboard, whether the capture is still on it, and the program in front, so the cause can be found.
+
 ## What's new in 0.1.69
 
 ### Video

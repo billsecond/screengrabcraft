@@ -1,6 +1,7 @@
 //! The strip of recent captures along the bottom of the editor: click one to open it, or the
 //! bin on one under the pointer to move it to the Recycle Bin. The mouse wheel over it goes back
-//! through older captures (all of them, a thumbnail made only for those in view), and All
+//! through older captures, a thumbnail a notch (all of them, a thumbnail made only for those in
+//! view). Its top edge is dragged to make the thumbnails bigger or smaller. All
 //! captures shows every one bigger, newest first, by day, with a search, and filters for
 //! favourites, the program a capture was taken from and its tags ([`crate::tags`]). A video has a
 //! play mark on its thumbnail; a favourite, a star.
@@ -16,8 +17,17 @@ use crate::icons::{self, Icon};
 use crate::services::RecentItem;
 use crate::theme::Tokens;
 
-/// A thumbnail's height (it is 1.4 times as wide).
+/// A thumbnail's usual height (it is 1.4 times as wide).
 pub const THUMB: f32 = 90.0;
+/// The smallest and biggest the thumbnails are made by dragging the strip's top edge.
+pub const THUMB_MIN: f32 = 56.0;
+pub const THUMB_MAX: f32 = 280.0;
+/// What the handle along the strip's top edge is called.
+pub const EDGE_NAME: &str = "Resize the recent captures";
+/// How tall that handle is.
+const EDGE: f32 = 7.0;
+/// The heading row (with the folder button) and the gap under it.
+const HEADING: f32 = 30.0 + 8.0;
 /// The room between thumbnails.
 const GAP: f32 = 14.0;
 /// The room round the strip's edges.
@@ -155,16 +165,93 @@ fn video_mark(p: &egui::Painter, inner: egui::Rect) {
     ));
 }
 
+/// Everything in the strip but its thumbnails: the handle, the heading row, the room for the
+/// scroll bar and the margins.
+fn chrome() -> f32 {
+    EDGE + HEADING + SCROLL_ROOM + f32::from(MARGIN.top) + f32::from(MARGIN.bottom)
+}
+
+/// The biggest the thumbnails may be in a window `window` points tall: the strip takes at most
+/// half of it.
+fn thumb_most(window: f32) -> f32 {
+    if window.is_finite() { (window * 0.5 - chrome()).clamp(THUMB_MIN, THUMB_MAX) } else { THUMB_MAX }
+}
+
+/// How tall the thumbnails are, as the strip's top edge was dragged (their usual size at first),
+/// within what a window `window` points tall leaves room for.
+pub fn thumb_height(ed: &Editor, window: f32) -> f32 {
+    ed.settings.strip_thumb.filter(|h| h.is_finite()).unwrap_or(THUMB).clamp(THUMB_MIN, thumb_most(window))
+}
+
+/// How far the mouse wheel moves the strip this frame, in points along it (`step`: a thumbnail
+/// and the gap after it, `page`: the strip's width), taken so that nothing else (the picture
+/// under it) also scrolls with it. A notch is a thumbnail; a touchpad goes by its points. With
+/// Shift, egui already turns the wheel sideways for the scroll area; with Ctrl it zooms, which
+/// the strip leaves alone.
+fn wheel_along(i: &mut egui::InputState, step: f32, page: f32) -> f32 {
+    let mut along = 0.0;
+    for e in &i.events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
+            if modifiers.shift || modifiers.command || modifiers.ctrl || !delta.y.is_finite() {
+                continue;
+            }
+            along += match unit {
+                egui::MouseWheelUnit::Line => delta.y * step,
+                egui::MouseWheelUnit::Page => delta.y * page,
+                egui::MouseWheelUnit::Point => delta.y,
+            };
+        }
+    }
+    i.smooth_scroll_delta.y = 0.0;
+    along
+}
+
 pub fn show(ed: &mut Editor, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     if !ed.services.has_paths() {
         return;
     }
-    // The heading row (with the folder button), a gap, the thumbnails, room for the scroll bar
-    // under them, and the margins.
-    let height = 30.0 + 8.0 + THUMB + SCROLL_ROOM + f32::from(MARGIN.top) + f32::from(MARGIN.bottom);
-    egui::Panel::bottom("recent_strip").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar).inner_margin(MARGIN)).show(ui, |ui| {
+    let window = ctx.viewport_rect().height();
+    let thumb = thumb_height(ed, window);
+    egui::Panel::bottom("recent_strip").exact_size(chrome() + thumb).frame(egui::Frame::NONE.fill(t.toolbar)).show(ui, |ui| {
+        // ---- the handle along the top edge: dragged up, the thumbnails grow ----
+        let whole = ui.available_rect_before_wrap();
+        let edge = egui::Rect::from_min_size(whole.left_top(), vec2(whole.width(), EDGE));
+        let grip = ui.interact(edge, ui.id().with("strip-edge"), Sense::click_and_drag());
+        grip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, EDGE_NAME));
+        if grip.dragged() {
+            let dy = ctx.input(|i| i.pointer.delta().y);
+            if dy.is_finite() && dy != 0.0 {
+                ed.settings.strip_thumb = Some((thumb - dy).clamp(THUMB_MIN, thumb_most(window)));
+            }
+        }
+        if grip.drag_stopped() {
+            ed.services.save_settings(&ed.settings);
+        }
+        if grip.double_clicked() {
+            ed.settings.strip_thumb = None;
+            ed.services.save_settings(&ed.settings);
+        }
+        let lit = grip.hovered() || grip.dragged();
+        if lit {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        crate::props::handle(ui.painter(), edge, true, lit, &t);
+        let _ = grip.on_hover_text("Drag to make the thumbnails bigger or smaller (a double click: their usual size)");
+        ui.add_space(EDGE);
+        egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| strip(ed, ui, thumb));
+    });
+    // Thumbnails of captures no longer listed are let go.
+    let listed: std::collections::HashSet<&str> = ed.recent.iter().filter(|r| listed_in(ed.kind, &r.path)).map(|r| r.path.as_str()).collect();
+    ed.thumbs.retain(|k, _| listed.contains(k.as_str()));
+}
+
+/// The strip's heading row and its thumbnails, `thumb` points tall.
+fn strip(ed: &mut Editor, ui: &mut Ui, thumb: f32) {
+    let t = Tokens::get(ui.ctx());
+    let ctx = ui.ctx().clone();
+    {
         let items = listed(ed);
         let video = ed.kind == crate::editor::EditorKind::Video;
         ui.horizontal(|ui| {
@@ -186,16 +273,10 @@ pub fn show(ed: &mut Editor, ui: &mut Ui) {
             ui.label(egui::RichText::new(words).color(t.muted));
             return;
         }
-        // The mouse wheel over the strip goes along it: down for older captures, up for newer.
-        let wheel = if ui.rect_contains_pointer(ui.max_rect()) {
-            ctx.input_mut(|i| {
-                let dy = i.smooth_scroll_delta.y;
-                i.smooth_scroll_delta.y = 0.0;
-                dy
-            })
-        } else {
-            0.0
-        };
+        // The mouse wheel over the strip goes along it, a thumbnail a notch: down for older
+        // captures, up for newer. (egui's smoothed scrolling moved it a fifth of one a notch.)
+        let (step, page) = (thumb * 1.4 + GAP, ui.available_width());
+        let wheel = if ui.rect_contains_pointer(ui.max_rect()) { ctx.input_mut(|i| wheel_along(i, step, page)) } else { 0.0 };
         egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
             if wheel != 0.0 {
                 ui.scroll_with_delta(vec2(wheel, 0.0));
@@ -203,7 +284,7 @@ pub fn show(ed: &mut Editor, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
                 for item in items.iter().take(MAX_SHOWN) {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(THUMB * 1.4, THUMB), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(thumb * 1.4, thumb), Sense::click());
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &item.name));
                     // Only those in view are drawn, and get a thumbnail made.
                     if !ui.is_rect_visible(rect) {
@@ -232,10 +313,7 @@ pub fn show(ed: &mut Editor, ui: &mut Ui) {
             });
             ui.add_space(SCROLL_ROOM);
         });
-    });
-    // Thumbnails of captures no longer listed are let go.
-    let listed: std::collections::HashSet<&str> = ed.recent.iter().filter(|r| listed_in(ed.kind, &r.path)).map(|r| r.path.as_str()).collect();
-    ed.thumbs.retain(|k, _| listed.contains(k.as_str()));
+    }
 }
 
 /// All captures: every capture as a bigger thumbnail, newest first, under the day it was taken

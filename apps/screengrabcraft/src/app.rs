@@ -613,7 +613,7 @@ impl Service {
                     None => {}
                 }
             }
-            Msg::Hotkey(id) => match self.keys.target(id) {
+            Msg::Hotkey(id) => match self.keys.target(log_press(&self.keys, id)) {
                 Some(Target::Pause) => self.toggle_pause(),
                 Some(Target::Stop) => self.stop_recording(false),
                 Some(Target::Draw) => self.toggle_drawing(),
@@ -1792,14 +1792,30 @@ fn enter_button(a: &AfterCapture) -> Action {
         .unwrap_or(Action::Default)
 }
 
+/// A shortcut pressed, in the log with what it's for and the program in front then (a press that
+/// never reaches here is another program's, or Windows'). Gives the id back.
+fn log_press(keys: &Registered, id: u32) -> u32 {
+    let what = keys.target(id).map_or_else(|| "nothing here".to_string(), |t| format!("{t:?}"));
+    log::info!("shortcut pressed: {what}; in front: {}", clipboard::front_program());
+    id
+}
+
 /// Puts a capture on the clipboard, waiting a few seconds for it while another program has it
-/// open; why not (and a line in the log) when it can't.
+/// open; why not (and a line in the log) when it can't. What then happens to it on the
+/// clipboard is watched for a while and logged (`clipboard::watch_after_copy`).
 fn copy_to_clipboard(pic: &Raster) -> Result<(), String> {
     let t = Instant::now();
     let r = clipboard::copy_image(pic);
     match &r {
-        Ok(()) => log::info!("capture: copied in {} ms", t.elapsed().as_millis()),
-        Err(e) => log::warn!("copying the capture: {e}"),
+        Ok(()) => {
+            let after = clipboard::state();
+            let how = after.map_or_else(String::new, |s| format!(" (a picture on it: {}, {} formats)", s.picture, s.formats));
+            log::info!("capture: copied in {} ms{how}", t.elapsed().as_millis());
+            if let Some(s) = after {
+                clipboard::watch_after_copy(s);
+            }
+        }
+        Err(e) => log::warn!("copying the capture: {e}; in front: {}", clipboard::front_program()),
     }
     r
 }
