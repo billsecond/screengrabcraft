@@ -1417,6 +1417,10 @@ pub struct EditorSettings {
     /// them was dragged; none for the usual share. Kept in bounds where it's used.
     #[serde(deserialize_with = "or_none")]
     pub properties_share: Option<f32>,
+    /// How tall the Recent strip's thumbnails are, in points, as the strip's top edge was
+    /// dragged; none for their usual size. Kept in bounds where it's used.
+    #[serde(deserialize_with = "or_none", skip_serializing_if = "Option::is_none")]
+    pub strip_thumb: Option<f32>,
     /// The tools' names left off the tool bar (they are under the icons when there is room).
     pub hide_tool_names: bool,
     /// The video editor's theme, by name, for the titles, lower thirds and callouts added from

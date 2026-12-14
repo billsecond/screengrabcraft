@@ -359,7 +359,7 @@ const PANE_MIN: f32 = 96.0;
 const PANE_TITLE: f32 = 28.0;
 
 /// A handle to drag: a line along it and a grip of dots in its middle, lit while it's hovered.
-fn handle(p: &egui::Painter, r: egui::Rect, across: bool, lit: bool, t: &Tokens) {
+pub(crate) fn handle(p: &egui::Painter, r: egui::Rect, across: bool, lit: bool, t: &Tokens) {
     // A bar of its own, edged on both sides, so it reads as something to take hold of.
     p.rect_filled(r, 0.0, if lit { t.hover } else { t.toolbar });
     let line = Stroke::new(1.0, t.border);

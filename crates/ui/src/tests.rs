@@ -944,6 +944,8 @@ struct DiskState {
     stills: Vec<(crate::services::VideoFormat, u32, String, (u32, u32))>,
     /// The captures handed to a program the owner chose (Open With).
     opened_with: Vec<String>,
+    /// How many times the editor's settings were saved.
+    settings_saved: u32,
 }
 
 /// A host with a fake disk, shared with the test.
@@ -1049,6 +1051,10 @@ impl Services for Disk {
             s.trashed.push(path.to_string());
         }
         Ok(())
+    }
+
+    fn save_settings(&self, _settings: &EditorSettings) {
+        self.0.borrow_mut().settings_saved += 1;
     }
 
     fn recent(&self) -> Vec<RecentItem> {
@@ -2343,6 +2349,98 @@ fn the_mouse_wheel_over_the_strip_goes_back_through_older_captures() {
     // The picture's view didn't zoom or move meanwhile.
     let zoom = h.state().view.zoom;
     assert!((zoom - h.state().view.zoom).abs() < f32::EPSILON);
+}
+
+/// One notch of the wheel.
+fn notch(h: &mut Harness<'_, Editor>, lines: f32) {
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, lines),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(3);
+}
+
+#[test]
+fn a_wheel_notch_over_the_strip_moves_it_a_whole_thumbnail() {
+    // Before, egui's smoothed scrolling moved it about 20 points a notch, a fifth of a
+    // thumbnail: on a real mouse it seemed not to scroll at all.
+    let disk = many_captures(60);
+    let mut h = on_disk(&disk, None);
+    h.run_steps(3);
+    let first = h.get_by_label("Capture 000.png").rect();
+    let step = first.width() + 14.0;
+    h.hover_at(first.center());
+    h.run_steps(1);
+    notch(&mut h, -1.0);
+    let one = h.get_by_label("Capture 000.png").rect();
+    assert!((first.min.x - one.min.x - step).abs() < 1.0, "one notch, one thumbnail: {first:?} -> {one:?} (step {step})");
+    for _ in 0..3 {
+        notch(&mut h, -1.0);
+    }
+    let four = h.get_by_label("Capture 000.png").rect();
+    assert!((first.min.x - four.min.x - 4.0 * step).abs() < 1.0, "four notches, four: {first:?} -> {four:?}");
+    // Up goes back to the newer ones.
+    notch(&mut h, 2.0);
+    let back = h.get_by_label("Capture 000.png").rect();
+    assert!((first.min.x - back.min.x - 2.0 * step).abs() < 1.0, "two back: {first:?} -> {back:?}");
+    // The picture's view didn't move meanwhile.
+    let center = h.state().view.center;
+    notch(&mut h, -1.0);
+    assert_eq!(h.state().view.center, center);
+}
+
+#[test]
+fn the_strip_is_resized_by_its_top_edge_and_remembers_it() {
+    use crate::strip::{EDGE_NAME, THUMB, THUMB_MAX, THUMB_MIN, thumb_height};
+    let disk = many_captures(20);
+    let mut h = on_disk(&disk, None);
+    h.run_steps(3);
+    let window = h.ctx.viewport_rect().height();
+    assert_eq!(thumb_height(h.state(), window), THUMB);
+    let small = h.get_by_label("Capture 000.png").rect();
+    // Up by 40: thumbnails 40 taller, and as much wider in proportion.
+    let edge = h.get_by_label(EDGE_NAME).rect().center();
+    drag(&mut h, edge, egui::pos2(edge.x, edge.y - 40.0));
+    let tall = h.state().settings.strip_thumb.unwrap_or_default();
+    assert!((tall - (THUMB + 40.0)).abs() < 2.0, "{tall}");
+    let big = h.get_by_label("Capture 000.png").rect();
+    assert!((big.height() - tall).abs() < 1.0 && (big.width() - tall * 1.4).abs() < 1.0, "{small:?} -> {big:?}");
+    assert!(disk.0.borrow().settings_saved > 0, "remembered");
+    // A wheel notch is still a whole thumbnail at the new size.
+    h.hover_at(big.center());
+    h.run_steps(1);
+    notch(&mut h, -1.0);
+    let moved = h.get_by_label("Capture 000.png").rect();
+    assert!((big.min.x - moved.min.x - (big.width() + 14.0)).abs() < 1.0, "{big:?} -> {moved:?}");
+    // Kept in bounds however far it's dragged, both ways.
+    let edge = h.get_by_label(EDGE_NAME).rect().center();
+    drag(&mut h, edge, egui::pos2(edge.x, edge.y - 2000.0));
+    let most = thumb_height(h.state(), window);
+    assert!(most <= THUMB_MAX && most < window * 0.5, "{most} in a window {window} tall");
+    let edge = h.get_by_label(EDGE_NAME).rect().center();
+    drag(&mut h, edge, egui::pos2(edge.x, edge.y + 2000.0));
+    assert_eq!(thumb_height(h.state(), window), THUMB_MIN);
+    // A double click: the usual size again.
+    let edge = h.get_by_label(EDGE_NAME).rect().center();
+    h.hover_at(edge);
+    h.run_steps(4);
+    // The harness's frames are a quarter of a second apart, and egui takes a press and a release
+    // a frame each: a double click may take longer here.
+    h.ctx.options_mut(|o| o.input_options.max_double_click_delay = 2.0);
+    for pressed in [true, false, true, false] {
+        h.event(egui::Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+    }
+    h.run_steps(5);
+    assert_eq!(h.state().settings.strip_thumb, None);
+    // Junk in the settings is no trouble.
+    for junk in [f32::NAN, f32::INFINITY, -5.0, 1e9] {
+        h.state_mut().settings.strip_thumb = Some(junk);
+        h.run_steps(2);
+        let got = thumb_height(h.state(), window);
+        assert!((THUMB_MIN..=THUMB_MAX).contains(&got), "{junk} -> {got}");
+    }
 }
 
 #[test]
