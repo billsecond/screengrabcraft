@@ -109,6 +109,117 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     when_free("copying text", BUSY_WAIT, || with(|cb| cb.set_text(text.to_string())))
 }
 
+// ---- what happens to a capture on the clipboard after it's copied (for the log) ----
+//
+// Now and then a capture is copied (the log says so) and yet isn't on the clipboard when the
+// owner pastes. These say, in the log, what changed the clipboard after the copy: when, whether a
+// picture is still on it, and the program in front then (the clipboard's own owner can't be
+// asked for safely here; the program in front is mostly the one that copied). Only asked, never
+// opened: opening the clipboard is what makes other programs' copies fail.
+
+/// How long after a copy the clipboard is watched.
+pub const WATCH: Duration = Duration::from_secs(15);
+/// The most changes logged after one copy.
+const WATCH_MOST: u32 = 8;
+/// How often it's looked at meanwhile.
+const WATCH_EVERY: Duration = Duration::from_millis(50);
+
+/// The clipboard as the system says it is, without opening it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    /// The system's count of changes to the clipboard.
+    pub seq: u32,
+    /// Whether a picture is on it.
+    pub picture: bool,
+    /// How many formats are on it.
+    pub formats: usize,
+    /// Whether a window owns it (none when a program copied with no window).
+    pub owned: bool,
+}
+
+/// The clipboard now; none where it can't be asked (not Windows, or no access).
+pub fn state() -> Option<State> {
+    imp::state()
+}
+
+/// The program whose window is in front (its file name), for the log.
+pub fn front_program() -> String {
+    imp::front_program()
+}
+
+/// A change to the clipboard `ms` after the capture was copied, as the log says it.
+pub fn change_line(ms: u128, now: &State, front: &str) -> String {
+    let what = if now.picture { "a picture is still on it" } else { "no picture is on it now" };
+    let owner = if now.owned { "a window owns it" } else { "no window owns it" };
+    format!("clipboard: changed {ms} ms after the capture was copied: {what} ({} formats, {owner}); in front: {front}", now.formats)
+}
+
+/// Watches the clipboard for [`WATCH`] after a capture was copied (`after`: as it was then) and
+/// logs each change and how it ended, on a thread of its own.
+pub fn watch_after_copy(after: State) {
+    let _ = std::thread::Builder::new().name("clipboard watch".into()).spawn(move || {
+        let t = Instant::now();
+        let (mut last, mut changes) = (after, 0u32);
+        while t.elapsed() < WATCH && changes < WATCH_MOST {
+            std::thread::sleep(WATCH_EVERY);
+            let Some(now) = state() else { return };
+            if now.seq != last.seq {
+                changes += 1;
+                log::info!("{}", change_line(t.elapsed().as_millis(), &now, &front_program()));
+                last = now;
+            }
+        }
+        match (changes, last.picture) {
+            (0, _) => log::info!("clipboard: the capture was still on it {} s after it was copied", WATCH.as_secs()),
+            (_, true) => log::info!("clipboard: {changes} change(s) after the copy; a picture is on it"),
+            (_, false) => log::warn!("clipboard: {changes} change(s) after the copy; the capture isn't on it any more"),
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::State;
+
+    /// The standard picture formats (CF_BITMAP, CF_DIB, CF_DIBV5).
+    const PICTURE_FORMATS: [u32; 3] = [2, 8, 17];
+
+    pub fn state() -> Option<State> {
+        let seq = clipboard_win::raw::seq_num()?.get();
+        Some(State {
+            seq,
+            picture: PICTURE_FORMATS.iter().any(|f| clipboard_win::raw::is_format_avail(*f)),
+            formats: clipboard_win::raw::count_formats().unwrap_or(0),
+            owned: clipboard_win::raw::get_owner().is_some(),
+        })
+    }
+
+    pub fn front_program() -> String {
+        use winsafe::co;
+        let Some(w) = winsafe::HWND::GetForegroundWindow() else { return "(nothing)".to_string() };
+        let (_, pid) = w.GetWindowThreadProcessId();
+        let path = winsafe::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid)
+            .and_then(|p| p.QueryFullProcessImageName(co::PROCESS_NAME::WIN32));
+        match path {
+            Ok(p) => p.rsplit(['\\', '/']).next().unwrap_or_default().to_string(),
+            Err(_) => format!("(process {pid})"),
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod imp {
+    use super::State;
+
+    pub fn state() -> Option<State> {
+        None
+    }
+
+    pub fn front_program() -> String {
+        "(not known here)".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +278,35 @@ mod tests {
         assert!(slept >= BUSY_WAIT && slept <= BUSY_WAIT + Duration::from_millis(250), "{slept:?}");
         assert!(refused < 40, "a bounded number of tries: {refused}");
         assert_eq!(said(&arboard::Error::ClipboardOccupied), BUSY);
+    }
+
+    #[test]
+    fn a_change_after_the_copy_says_whether_the_picture_is_still_there_and_whats_in_front() {
+        let gone = State { seq: 9, picture: false, formats: 4, owned: true };
+        assert_eq!(
+            change_line(1200, &gone, "Teams.exe"),
+            "clipboard: changed 1200 ms after the capture was copied: no picture is on it now (4 formats, a window owns it); in front: Teams.exe"
+        );
+        let kept = State { seq: 10, picture: true, formats: 3, owned: false };
+        let line = change_line(20, &kept, "rdpclip.exe");
+        assert!(line.contains("a picture is still on it") && line.contains("no window owns it") && line.ends_with("rdpclip.exe"), "{line}");
+    }
+
+    /// The real clipboard asked without opening it, and the program in front named
+    /// (`cargo test -p screengrabcraft-desktop live_the_clipboard_is_asked -- --ignored --nocapture`).
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "uses this computer's clipboard: leaves a small made-up picture on it"]
+    fn live_the_clipboard_is_asked_without_opening_it() {
+        copy_image(&made_up()).unwrap();
+        let s = state().unwrap();
+        assert!(s.picture && s.formats > 0, "{s:?}");
+        copy_text("words").unwrap();
+        let t = state().unwrap();
+        assert!(t.seq != s.seq && !t.picture, "{s:?} -> {t:?}");
+        let front = front_program();
+        println!("in front: {front}");
+        assert!(!front.is_empty());
     }
 
     #[test]
