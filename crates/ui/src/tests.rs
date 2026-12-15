@@ -2363,6 +2363,27 @@ fn notch(h: &mut Harness<'_, Editor>, lines: f32) {
 }
 
 #[test]
+fn a_wheel_notch_over_the_picture_moves_it_twice_as_far_as_egui_would() {
+    // egui's 40 points a notch moved the picture too slowly.
+    let mut ed = Editor::new(Box::new(Clipboard::default()), EditorSettings::default());
+    ed.session.replace(square_picture().session.doc.clone());
+    ed.view.fit_pending = true;
+    let mut h = ready(ed, Tool::Select);
+    h.state_mut().view.set_zoom(4.0, None);
+    h.run_steps(2);
+    let p = at(&h, 200.0, 150.0);
+    h.hover_at(p);
+    h.run_steps(1);
+    let before = h.state().view.center;
+    notch(&mut h, -1.0);
+    h.run_steps(10);
+    let moved = (h.state().view.center.y - before.y) * h.state().view.scale();
+    let want = egui::InputOptions::default().line_scroll_speed * crate::WHEEL_SPEED;
+    assert!((moved - want).abs() < 1.0, "a notch down moved the picture {moved} points, not {want}");
+    assert!((h.state().view.center.x - before.x).abs() < 0.01, "and not sideways");
+}
+
+#[test]
 fn a_wheel_notch_over_the_strip_moves_it_a_whole_thumbnail() {
     // Before, egui's smoothed scrolling moved it about 20 points a notch, a fifth of a
     // thumbnail: on a real mouse it seemed not to scroll at all.
@@ -3249,6 +3270,29 @@ fn ctrl_a_then_ctrl_c_copies_the_whole_picture_with_its_annotations() {
     h.event(egui::Event::Copy);
     h.run_steps(2);
     assert!(clip.0.borrow().as_ref().is_some_and(|r| r.width() < 100), "one annotation alone");
+}
+
+#[test]
+fn ctrl_a_on_a_picture_without_annotations_selects_it_and_ctrl_c_copies_it() {
+    // Select All had nothing to select, and said so in red: the picture looked not selected.
+    let clip = Clipboard::default();
+    let mut ed = Editor::new(Box::new(clip.clone()), EditorSettings::default());
+    ed.session.replace(square_picture().session.doc.clone());
+    ed.view.fit_pending = true;
+    let mut h = ready(ed, Tool::Draw(Kind::Arrow));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(2);
+    let err = h.state().toast.as_ref().filter(|t| t.2).map(|t| t.0.clone());
+    assert_eq!(err, None, "no error");
+    assert!(h.state().everything_selected(), "the picture is selected");
+    assert_eq!(h.state().tool, Tool::Select);
+    h.event(egui::Event::Copy);
+    h.run_steps(2);
+    assert_eq!(clip.0.borrow().as_ref().map(|r| (r.width(), r.height())), Some((400, 300)), "the whole picture");
+    // Esc lets go of it.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().everything_selected());
 }
 
 #[test]
