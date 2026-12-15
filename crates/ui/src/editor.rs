@@ -1336,12 +1336,16 @@ impl Editor {
     pub fn select_all(&mut self, ctx: &egui::Context) {
         self.set_tool(Tool::Select);
         self.area = None;
-        self.run(ctx, "edit.selectAll", json!({}));
+        // A picture without annotations is still all selected: Select All (the command, which
+        // has nothing to select then) isn't asked, so no error is shown.
+        if !self.session.doc.objects.is_empty() {
+            self.run(ctx, "edit.selectAll", json!({}));
+        }
         self.everything = Some(self.session.selected());
     }
 
     /// Whether what Select All selected is still the selection.
-    fn everything_selected(&self) -> bool {
+    pub(crate) fn everything_selected(&self) -> bool {
         self.everything.as_ref().is_some_and(|all| *all == self.session.selected())
     }
 
@@ -1580,6 +1584,7 @@ impl Editor {
     pub fn logic(&mut self, ctx: &egui::Context) {
         if !self.fonts_installed {
             crate::install_fonts(ctx);
+            crate::wheel_speed(ctx);
             self.fonts_installed = true;
         }
         if self.theme_applied != Some(self.settings.theme) {
@@ -1839,6 +1844,7 @@ impl Editor {
                 self.session.cancel();
                 self.drag = None;
             } else {
+                self.everything = None;
                 self.run(ctx, "edit.selectNone", json!({}));
             }
         }

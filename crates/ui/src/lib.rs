@@ -76,9 +76,23 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// How much faster than egui's own a mouse wheel's notch scrolls: egui's (40 points a notch on a
+/// computer) moved the picture and the panes too slowly. Touchpads, which scroll by points, are left
+/// as they are.
+pub const WHEEL_SPEED: f32 = 2.0;
+
+/// The mouse wheel's speed, [`WHEEL_SPEED`] times egui's own. Call once per context.
+pub fn wheel_speed(ctx: &egui::Context) {
+    ctx.options_mut(|o| {
+        let base = egui::InputOptions::default().line_scroll_speed;
+        o.input_options.line_scroll_speed = base * WHEEL_SPEED;
+    });
+}
+
 /// A dark or light look for a window that follows the system unless told otherwise.
 pub fn setup(ctx: &egui::Context, theme: screengrabcraft_model::Theme) {
     install_fonts(ctx);
+    wheel_speed(ctx);
     theme::apply(ctx, theme);
 }
 

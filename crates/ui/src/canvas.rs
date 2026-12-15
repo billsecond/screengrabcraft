@@ -1769,6 +1769,13 @@ fn paint(ed: &mut Editor, ui: &mut Ui, clip: egui::Rect) {
         painter.rect_stroke(r, 0.0, Stroke::new(1.0, t.handle), StrokeKind::Middle);
     }
 
+    // Select All: the whole picture is selected too (Copy takes it as shown), framed like an area.
+    if ed.area.is_none() && ed.everything_selected() {
+        let r = ed.view.rect_to_screen(ed.session.doc.bounds());
+        painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Middle);
+        dashed_rect(&painter, r, Color32::WHITE);
+    }
+
     // The area selected with the Selection tool: a frame of dashes in black and white (it shows
     // on any picture), and its size.
     if let Some(a) = ed.area {
