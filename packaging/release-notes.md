@@ -1,3 +1,10 @@
+## What's new in 0.1.71
+
+### Editor
+
+- **Ctrl+A, Ctrl+C copies the whole picture:** Ctrl+A selects everything, the picture with all its annotations, and frames it; Ctrl+C then copies it as you see it, annotations and all, as one picture. On a picture without annotations, Ctrl+A showed an error and nothing looked selected. Esc lets go.
+- **The mouse wheel scrolls twice as far:** each notch moves the picture, and the panes and lists, twice as far as before. A touchpad scrolls as it did.
+
 ## What's new in 0.1.70
 
 ### Capture
